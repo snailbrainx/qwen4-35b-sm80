@@ -53,59 +53,62 @@ Thinking is on by default. `"chat_template_kwargs": {"enable_thinking": false}` 
 
 Any extra arguments are passed to `vllm serve`.
 
-## DFlash2 or MTP?
-
-Both draft several tokens ahead, and the model checks every one of them, so they change the speed and not the model.
-
-- **`SPEC=dflash2`** (default): a separate small model guesses 7 tokens a step. Much faster on lists and code at any number
-  of users, and on prose for up to about 4.
-- **`SPEC=mtp`**: Qwen's own draft layer guesses 2 tokens a step. Faster on prose from about 8 users, and on text that is hard to
-  predict.
-
 ## Results
 
-One CMP 170HX at 180 W, PCIe Gen2 x16, 4 Dec 2026, thinking off. Each server first ran a throwaway pass of every test.
+This recipe as `run.sh` starts it, on one CMP 170HX at 180 W, PCIe Gen2 x16, 4 Dec 2026, thinking off.
 
 **Writing, total tok/s over all users**
 
-| Users at once | Lists, DFlash2 | Lists, MTP | Code, DFlash2 | Code, MTP | Prose, DFlash2 | Prose, MTP |
-|---:|---:|---:|---:|---:|---:|---:|
-| 1 | **646** | 270 | **518** | 269 | **290** | 235 |
-| 2 | **1,073** | 473 | **868** | 456 | **463** | 405 |
-| 4 | **1,864** | 827 | **1,225** | 717 | **833** | 663 |
-| 8 | **2,671** | 1,460 | **1,744** | 1,186 | 1,108 | **1,130** |
-| 16 | **3,447** | 2,212 | **2,338** | 1,776 | 1,465 | **1,719** |
-| 32 | **4,293** | 2,964 | **2,928** | 2,374 | 1,821 | **2,310** |
-
-Lists are "count from 1 to 200", code is one Python task per user, prose is an explanation of hash maps: 400 tokens at
-temperature 0, median of 5 runs. With 32 users the slowest first token took 0.2-0.3 s. Runs vary by about 5% on most rows and
-up to 15% on code.
-
-**Harder text**: 1k-token prompts of random words, temperature 0.7, total tok/s
-
-| Users at once | 2 | 4 | 8 | 16 | 32 |
-|---|---:|---:|---:|---:|---:|
-| DFlash2 | 256 | 431 | 575 | 721 | 892 |
-| MTP | **305** | **483** | **772** | **1,112** | **1,373** |
+| Users at once | Lists | Code | Prose | Random words |
+|---:|---:|---:|---:|---:|
+| 1 | 646 | 518 | 290 | 172 |
+| 2 | 1,073 | 868 | 463 | 256 |
+| 4 | 1,864 | 1,225 | 833 | 431 |
+| 8 | 2,671 | 1,744 | 1,108 | 575 |
+| 16 | 3,447 | 2,338 | 1,465 | 721 |
+| 32 | 4,293 | 2,928 | 1,821 | 892 |
 
 **Reading a prompt, one user**
 
-| Prompt length | 8k | 32k | 65k | 131k | 262k |
-|---|---:|---:|---:|---:|---:|
-| DFlash2, tok/s | 11,095 | 10,481 | 10,301 | 10,028 | 9,524 |
-| DFlash2, wait for the first token | 0.7 s | 3.1 s | 6.4 s | 13.1 s | 27.5 s |
-| MTP, tok/s | 10,916 | 10,052 | 9,883 | 9,579 | 9,122 |
+| Prompt length | Tok/s | Wait for the first token |
+|---:|---:|---:|
+| 8k | 11,095 | 0.7 s |
+| 32k | 10,481 | 3.1 s |
+| 65k | 10,301 | 6.4 s |
+| 131k | 10,028 | 13.1 s |
+| 262k | 9,524 | 27.5 s |
 
-Writing after a long prompt stays level: 168-179 tok/s (DFlash2) and 186-199 (MTP) from 1k to 262k tokens of context.
-The KV cache holds 1.34 million tokens with DFlash2 and 1.40 million with MTP, about five full 262k contexts.
+Writing after a long prompt stays level: 168-179 tok/s from 1k to 262k tokens of context (random words). The KV cache holds
+1.34 million tokens, about five full 262k contexts.
 
 **Against the image without patches** (one MTP draft token, 90% of GPU memory, the same card model and tests)
 
-| | Unpatched | MTP | **DFlash2** |
-|---|---:|---:|---:|
-| One user: lists / code / prose | 195 / 192 / 180 | 270 / 269 / 235 | **646 / 518 / 290** |
-| 8 users: lists / code / prose | 1,144 / 955 / 970 | 1,460 / 1,186 / 1,130 | **2,671 / 1,744 / 1,108** |
-| Reading 32k / 262k tokens | 9,851 / 8,914 | 10,052 / 9,122 | **10,481 / 9,524** |
+| | Unpatched | **This recipe** |
+|---|---:|---:|
+| One user: lists / code / prose | 195 / 192 / 180 | **646 / 518 / 290** |
+| 8 users: lists / code / prose | 1,144 / 955 / 970 | **2,671 / 1,744 / 1,108** |
+| Reading 32k / 262k tokens | 9,851 / 8,914 | **10,481 / 9,524** |
+
+How it was measured: lists are "count from 1 to 200", code is one Python task per user, prose is an explanation of hash maps,
+each 400 tokens at temperature 0, median of 5 runs. Random words are 1k-token prompts answered at temperature 0.7, one run; the
+one-user figure there leaves out the wait for the first token. Each server first ran a throwaway pass of every test. Runs vary by
+about 5% on most rows and up to 15% on code.
+
+## Optional: Qwen's own draft layer
+
+Both options draft several tokens ahead and the model checks every one, so they change the speed and not the model. The default
+(DFlash2) uses a separate small drafter that guesses 7 tokens a step. `SPEC=mtp` uses the draft layer built into Qwen4, which
+guesses 2. It needs no second download, and is faster for prose from about 16 users and for text that is hard to predict. Total
+tok/s with `SPEC=mtp`:
+
+| Users at once | Lists | Code | Prose | Random words |
+|---:|---:|---:|---:|---:|
+| 1 | 270 | 269 | 235 | 197 |
+| 2 | 473 | 456 | 405 | 305 |
+| 4 | 827 | 717 | 663 | 483 |
+| 8 | 1,460 | 1,186 | 1,130 | 772 |
+| 16 | 2,212 | 1,776 | 1,719 | 1,112 |
+| 32 | 2,964 | 2,374 | 2,310 | 1,373 |
 
 ## Output quality
 
