@@ -130,8 +130,10 @@ memory. Measured with a new picture each time, one user, 10 runs:
 | 3840x2160 | 8,191 | 2.7 s | 2.7 s |
 
 It then writes at about 250-350 tok/s. With 32 users each sending a 1280x720 picture, it writes 954 tok/s in total. It answered 85
-of 85 questions about generated test pictures: small text up to 4K, counting shapes, bar charts, and two pictures at once. Video is
-untested.
+of 85 questions about generated test pictures: small text up to 4K, counting shapes, bar charts, and two pictures at once.
+
+Short videos work too (`video_url`): 8 of 8 right in a quick test with clips of 4 to 30 seconds. A 30-second 720p clip took about
+3 seconds to answer.
 
 Text runs at about the same speed with `VISION=on`: most results were within 5% of the tables above, and the first token comes up
 to 0.1 s later with many users. `VISION=on` uses vLLM's Python frontend, because the Rust one sometimes took seconds, and once over
