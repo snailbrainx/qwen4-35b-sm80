@@ -1,0 +1,25 @@
+qwen4-35b-sm80
+Copyright 2026 snailbrainx
+
+This product includes software from the vLLM project (https://github.com/vllm-project/vllm),
+Copyright contributors to the vLLM project, licensed under the Apache License, Version 2.0.
+
+The following files under patches/vllm/ are modified copies of files from the
+vllm/vllm-openai:qwen4 image (vLLM 0.1.dev26393+gf247de72b), changed to run faster on
+NVIDIA sm_80 (Ampere) GPUs and to accept a DFlash2 drafter; patches/sm80.diff shows every change:
+
+  model_executor/kernels/linear/cute_dsl/_skinny_gemm.py
+  model_executor/models/config.py
+  model_executor/models/qwen3_dflash2.py
+  models/qwen4_exp/nvidia/hyperconnection.py
+  models/qwen4_exp/nvidia/low_latency_gemm.py
+  models/qwen4_exp/nvidia/model.py
+  models/qwen4_exp/nvidia/ops/cute_dsl/_hc_down_silu_fma.py
+  models/qwen4_exp/nvidia/ops/cute_dsl/hc_down_silu.py
+  models/qwen4_exp/nvidia/ops/hc.py
+  models/qwen4_exp/nvidia/ops/qsa.py
+
+The changes that let a DFlash2 drafter read Qwen4's hidden states (marked [t2w-dflash-taps] in
+model.py and config.py) are by Tech2wild, from patches/qwen4_dflash2_taps.diff in
+https://github.com/tonyd2wild/Qwen4-35B-A3B-RTX3090, offered there under the Apache License,
+Version 2.0.

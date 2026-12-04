@@ -1,0 +1,1799 @@
+--- a/vllm/model_executor/kernels/linear/cute_dsl/_skinny_gemm.py
++++ b/vllm/model_executor/kernels/linear/cute_dsl/_skinny_gemm.py
+@@ -226,7 +226,7 @@
+         )
+         smem = cutlass.utils.SmemAllocator()
+         partials = smem.allocate_tensor(cutlass.Float32, smem_layout, byte_alignment=16)
+-        with cute.arch.elect_one():
++        if cute.arch.lane_idx() == 0:
+             for mi in cutlass.range_constexpr(num_rows):
+                 for ni in cutlass.range_constexpr(outputs_per_block):
+                     partials[mi, ni, warp_idx] = acc[mi, ni]
+--- a/vllm/model_executor/models/config.py
++++ b/vllm/model_executor/models/config.py
+@@ -1633,6 +1633,7 @@
+             "mtp",
+             "ngram",
+             "ngram_gpu",
++            "dflash",  # [t2w-dflash-taps]
+         }:
+             raise NotImplementedError(
+                 "Qwen4Exp speculative decoding supports only its native MTP "
+--- a/vllm/model_executor/models/qwen3_dflash2.py
++++ b/vllm/model_executor/models/qwen3_dflash2.py
+@@ -563,6 +563,11 @@
+             scale=float(draft_config.get("output_multiplier", 1.0)),
+             soft_cap=softcap if softcap > 0 else None,
+         )
++        from vllm.models.qwen4_exp.nvidia.low_latency_gemm import (
++            enable_qwen4_exp_low_latency_gemm,
++        )
++
++        enable_qwen4_exp_low_latency_gemm(self, vllm_config.model_config.dtype)
+ 
+     def compute_candidates(
+         self, hidden_states: torch.Tensor
+--- a/vllm/models/qwen4_exp/nvidia/hyperconnection.py
++++ b/vllm/models/qwen4_exp/nvidia/hyperconnection.py
+@@ -47,6 +47,8 @@
+     hc_combine_norm,
+     hc_down_silu_sm100,
+     hc_down_silu_sm100_supported,
++    hc_down_silu_triton,
++    hc_down_silu_triton_supported,
+     hc_gate_mix,
+     hc_silu,
+     hc_up_gate_mix_small_m_supported,
+@@ -122,14 +124,19 @@
+             self._use_hc_down_silu = (
+                 weight.shape[1] % 8 == 0
+                 and weight.dtype == torch.bfloat16
+-                and current_platform.has_device_capability(90)
++                and current_platform.has_device_capability(80)
+             )
+             self._use_hc_down_silu_sm100 = (
+                 not envs.VLLM_BATCH_INVARIANT
+                 and hc_down_silu_sm100_supported(weight, self.hc_lowrank, self.hc_count)
+             )
++            self._use_hc_down_silu_triton = (
++                not envs.VLLM_BATCH_INVARIANT
++                and hc_down_silu_triton_supported(weight, self.hc_lowrank, self.hc_count)
++            )
+         else:
+             self._use_hc_down_silu_sm100 = False
++            self._use_hc_down_silu_triton = False
+             self.input_mix_weight_down = ReplicatedLinear(
+                 self.hyper_hidden_size,
+                 self.hc_lowrank,
+@@ -165,15 +172,17 @@
+         if self._use_hc_up_gate_mix_small_m and (
+             current_platform.is_device_capability_family(100)
+             or current_platform.is_device_capability(90)
++            or current_platform.is_device_capability(80)
+         ):
+             # CuTe DSL is imported only where the kernel can run.
+             from .ops.cute_dsl.hc_up_gate_mix_small_m import hc_up_gate_mix_small_m
+ 
++            max_warmup_m = 16 if current_platform.is_device_capability(80) else 32
+             # Covers M <= 32, the largest threshold in _up_gate_mix.
+             hc_up_gate_mix_small_m.register_warmup(
+                 self.hidden_size,
+                 self.hc_lowrank,
+-                32,
++                max_warmup_m,
+                 w_up.dtype,
+                 # Processed-weight loading builds the model on meta.
+                 torch.accelerator.current_device_index(),
+@@ -187,14 +196,32 @@
+             return hc_silu(self.input_mix_weight_down(xn), self.hc_count), None
+ 
+         num_tokens = xn.shape[0]
+-        use_sm100 = self._use_hc_down_silu_sm100 and isinstance(
++        is_plain = isinstance(
+             self.input_mix_weight_down_block_inject, MergedColumnParallelLinear
+         )
++        use_sm100 = self._use_hc_down_silu_sm100 and is_plain
+         if use_sm100 and num_tokens >= self._sm100_down_min_m:
+             return hc_down_silu_sm100(
+                 xn, self.input_mix_weight_down_block_inject.weight
+             )
+-        cutedsl_max_m = self._sm100_down_min_m - 1 if use_sm100 else MAX_FUSED_M
++        sm80 = current_platform.is_device_capability(80)
++        if (
++            sm80
++            and self._use_hc_down_silu_triton
++            and is_plain
++            and not envs.VLLM_BATCH_INVARIANT
++            and 5 <= num_tokens <= 128
++        ):
++            return hc_down_silu_triton(
++                xn,
++                self.input_mix_weight_down_block_inject.weight,
++                self.hc_lowrank,
++                self.hc_count,
++            )
++        if sm80:
++            cutedsl_max_m = 4
++        else:
++            cutedsl_max_m = self._sm100_down_min_m - 1 if use_sm100 else MAX_FUSED_M
+         if (
+             self._use_hc_down_silu
+             and not envs.VLLM_BATCH_INVARIANT
+@@ -219,6 +246,7 @@
+         lora = not isinstance(self.input_mix_weight_up, ReplicatedLinear)
+         sm100 = current_platform.is_device_capability_family(100)
+         sm90 = current_platform.is_device_capability(90)
++        sm80 = current_platform.is_device_capability(80)
+ 
+         if not lora and sm100 and self._use_hc_up_gate_mix_tcgen05:
+             if num_tokens <= 32:
+@@ -236,6 +264,14 @@
+             if self._use_hc_up_gate_mix_triton and num_tokens >= 512:
+                 return hc_up_gate_mix_triton(lowrank, xn, w_up)
+ 
++        if not lora and sm80:
++            if self._use_hc_up_gate_mix_small_m and num_tokens <= 16:
++                from .ops.cute_dsl.hc_up_gate_mix_small_m import hc_up_gate_mix_small_m
++
++                return hc_up_gate_mix_small_m(lowrank, xn, w_up)
++            if self._use_hc_up_gate_mix_triton and num_tokens > 16:
++                return hc_up_gate_mix_triton(lowrank, xn, w_up)
++
+         gate = self.input_mix_weight_up(lowrank)  # [M, D]
+         return hc_gate_mix(xn, gate, self.hc_count)
+ 
+--- a/vllm/models/qwen4_exp/nvidia/low_latency_gemm.py
++++ b/vllm/models/qwen4_exp/nvidia/low_latency_gemm.py
+@@ -22,8 +22,438 @@
+     UnquantizedEmbeddingMethod,
+ )
+ from vllm.platforms import current_platform
++from vllm.triton_utils import tl, triton
+ from vllm.utils.torch_utils import direct_register_custom_op
+ 
++
++# SM80 (CMP 170HX / A100) CuTe-DSL CuteSkinnyGemm plans selected by CUDA-graph
++# (hot + L2-flushed) autotuning across Qwen4-35B-A3B and DFlash2 BF16 shapes.
++QWEN4_EXP_SM80_GEMM_PLANS: dict[tuple[int, int], dict[int, SkinnyGemmConfig]] = {
++    # GDN fused QKVZ projection (1.26x-1.41x over cuBLAS for M=1..4).
++    (12288, 2048): {
++        1: SkinnyGemmConfig(1, 32, 1, k_unroll=1, vector_width=4, static_k=2048),
++        2: SkinnyGemmConfig(2, 32, 2, k_unroll=1, vector_width=4, static_k=2048),
++        3: SkinnyGemmConfig(3, 32, 4, k_unroll=4, vector_width=4, static_k=2048),
++        4: SkinnyGemmConfig(4, 32, 4, k_unroll=4, vector_width=4, static_k=2048),
++    },
++    # QSA fused QKV/gate + indexer Q/K projection (1.36x-1.56x for M=1..4).
++    (9856, 2048): {
++        1: SkinnyGemmConfig(1, 32, 2, k_unroll=4, vector_width=4, static_k=2048),
++        2: SkinnyGemmConfig(2, 32, 1, k_unroll=1, vector_width=4, static_k=2048),
++        3: SkinnyGemmConfig(3, 32, 1, k_unroll=4, vector_width=4, static_k=2048),
++        4: SkinnyGemmConfig(4, 64, 2, k_unroll=4, vector_width=4, static_k=2048),
++    },
++    # PLE fused KV projection (1.36x-1.54x for M=1..4).
++    (10240, 2048): {
++        1: SkinnyGemmConfig(1, 32, 2, k_unroll=4, vector_width=4, static_k=2048),
++        2: SkinnyGemmConfig(2, 32, 1, k_unroll=2, vector_width=4, static_k=2048),
++        3: SkinnyGemmConfig(3, 32, 1, k_unroll=1, vector_width=4, static_k=2048),
++        4: SkinnyGemmConfig(4, 32, 2, k_unroll=4, vector_width=4, static_k=2048),
++    },
++    # GDN and QSA output projections (1.37x-1.47x for M=1..4).
++    (2048, 4096): {
++        1: SkinnyGemmConfig(1, 32, 4, k_unroll=2, vector_width=4, static_k=4096),
++        2: SkinnyGemmConfig(2, 128, 1, k_unroll=4, vector_width=4, static_k=4096),
++        3: SkinnyGemmConfig(3, 32, 2, k_unroll=2, vector_width=8, static_k=4096),
++        4: SkinnyGemmConfig(4, 32, 2, k_unroll=2, vector_width=8, static_k=4096),
++    },
++    # Shared-expert fused gate/up projection (1.44x-1.68x for M=1..4).
++    (1024, 2048): {
++        1: SkinnyGemmConfig(1, 64, 2, k_unroll=2, vector_width=4, static_k=2048),
++        2: SkinnyGemmConfig(2, 128, 1, k_unroll=4, vector_width=4, static_k=2048),
++        3: SkinnyGemmConfig(3, 32, 2, k_unroll=2, vector_width=8, static_k=2048),
++        4: SkinnyGemmConfig(4, 64, 2, k_unroll=2, vector_width=4, static_k=2048),
++    },
++    # Shared-expert down projection (1.20x-1.70x up to M=16).
++    (2048, 512): {
++        1: SkinnyGemmConfig(1, 32, 2, k_unroll=2, vector_width=8, static_k=512),
++        2: SkinnyGemmConfig(2, 32, 2, k_unroll=4, vector_width=4, static_k=512),
++        3: SkinnyGemmConfig(3, 32, 2, k_unroll=4, vector_width=4, static_k=512),
++        4: SkinnyGemmConfig(4, 32, 2, k_unroll=1, vector_width=8, static_k=512),
++        6: SkinnyGemmConfig(6, 32, 1, k_unroll=1, vector_width=4, static_k=512),
++        8: SkinnyGemmConfig(8, 32, 4, k_unroll=1, vector_width=4, static_k=512),
++        9: SkinnyGemmConfig(9, 32, 2, k_unroll=1, vector_width=8, static_k=512),
++        12: SkinnyGemmConfig(12, 32, 2, k_unroll=1, vector_width=8, static_k=512),
++        16: SkinnyGemmConfig(16, 32, 2, k_unroll=1, vector_width=8, static_k=512),
++    },
++    # MoE router gate (1.05x-2.09x up to M=16).
++    (256, 2048): {
++        1: SkinnyGemmConfig(1, 256, 1, k_unroll=4, vector_width=4, static_k=2048),
++        2: SkinnyGemmConfig(2, 32, 1, k_unroll=2, vector_width=8, static_k=2048),
++        3: SkinnyGemmConfig(3, 128, 1, k_unroll=1, vector_width=4, static_k=2048),
++        4: SkinnyGemmConfig(4, 128, 1, k_unroll=1, vector_width=4, static_k=2048),
++        6: SkinnyGemmConfig(6, 64, 1, k_unroll=1, vector_width=4, static_k=2048),
++        8: SkinnyGemmConfig(8, 64, 1, k_unroll=1, vector_width=4, static_k=2048),
++        9: SkinnyGemmConfig(9, 128, 1, k_unroll=4, vector_width=8, static_k=2048),
++        12: SkinnyGemmConfig(12, 128, 1, k_unroll=4, vector_width=8, static_k=2048),
++        16: SkinnyGemmConfig(16, 128, 2, k_unroll=4, vector_width=8, static_k=2048),
++    },
++    # GDN fused B/A projection (1.41x-2.89x up to M=16).
++    (64, 2048): {
++        1: SkinnyGemmConfig(1, 256, 2, k_unroll=4, vector_width=4, static_k=2048),
++        2: SkinnyGemmConfig(2, 128, 2, k_unroll=4, vector_width=4, static_k=2048),
++        3: SkinnyGemmConfig(3, 128, 1, k_unroll=2, vector_width=8, static_k=2048),
++        4: SkinnyGemmConfig(4, 128, 2, k_unroll=4, vector_width=8, static_k=2048),
++        6: SkinnyGemmConfig(6, 128, 1, k_unroll=1, vector_width=8, static_k=2048),
++        8: SkinnyGemmConfig(8, 128, 2, k_unroll=2, vector_width=8, static_k=2048),
++        9: SkinnyGemmConfig(9, 256, 2, k_unroll=2, vector_width=4, static_k=2048),
++        12: SkinnyGemmConfig(12, 256, 2, k_unroll=2, vector_width=4, static_k=2048),
++        16: SkinnyGemmConfig(16, 128, 1, k_unroll=2, vector_width=4, static_k=2048),
++    },
++    # Shared-expert scalar gate (1.23x-2.58x up to M=16).
++    (1, 2048): {
++        1: SkinnyGemmConfig(1, 128, 1, k_unroll=1, vector_width=4, static_k=2048),
++        2: SkinnyGemmConfig(2, 128, 1, k_unroll=2, vector_width=8, static_k=2048),
++        3: SkinnyGemmConfig(3, 64, 1, k_unroll=1, vector_width=4, static_k=2048),
++        4: SkinnyGemmConfig(4, 128, 1, k_unroll=4, vector_width=8, static_k=2048),
++        6: SkinnyGemmConfig(6, 128, 1, k_unroll=2, vector_width=8, static_k=2048),
++        8: SkinnyGemmConfig(8, 128, 1, k_unroll=2, vector_width=8, static_k=2048),
++        9: SkinnyGemmConfig(9, 128, 1, k_unroll=1, vector_width=8, static_k=2048),
++        12: SkinnyGemmConfig(12, 128, 1, k_unroll=1, vector_width=8, static_k=2048),
++        16: SkinnyGemmConfig(16, 256, 1, k_unroll=1, vector_width=4, static_k=2048),
++    },
++    # Final HC down projection (1.20x-1.96x for M=1..6).
++    (256, 8192): {
++        1: SkinnyGemmConfig(1, 256, 2, k_unroll=4, vector_width=4, static_k=8192),
++        2: SkinnyGemmConfig(2, 128, 1, k_unroll=2, vector_width=8, static_k=8192),
++        3: SkinnyGemmConfig(3, 128, 2, k_unroll=2, vector_width=8, static_k=8192),
++        4: SkinnyGemmConfig(4, 128, 1, k_unroll=4, vector_width=4, static_k=8192),
++        6: SkinnyGemmConfig(6, 128, 1, k_unroll=4, vector_width=4, static_k=8192),
++    },
++    # LM head (1.04x for M=1..4; M=5..64 uses SM80 Triton TC below).
++    (248320, 2048): {
++        1: SkinnyGemmConfig(1, 256, 2, k_unroll=1, vector_width=4, static_k=2048),
++        2: SkinnyGemmConfig(2, 128, 2, k_unroll=4, vector_width=8, static_k=2048),
++        3: SkinnyGemmConfig(3, 64, 4, k_unroll=1, vector_width=8, static_k=2048),
++        4: SkinnyGemmConfig(4, 32, 4, k_unroll=2, vector_width=4, static_k=2048),
++    },
++    # DFlash2 context feature combine FC (1.26x-1.44x for M=1..4).
++    (2048, 10240): {
++        1: SkinnyGemmConfig(1, 128, 1, k_unroll=4, vector_width=4, static_k=10240),
++        2: SkinnyGemmConfig(2, 64, 1, k_unroll=4, vector_width=4, static_k=10240),
++        3: SkinnyGemmConfig(3, 32, 2, k_unroll=2, vector_width=4, static_k=10240),
++        4: SkinnyGemmConfig(4, 32, 2, k_unroll=2, vector_width=8, static_k=10240),
++    },
++    # DFlash2 QKV projection (1.26x-1.37x for M=1..4).
++    (2560, 2048): {
++        1: SkinnyGemmConfig(1, 32, 4, k_unroll=1, vector_width=4, static_k=2048),
++        2: SkinnyGemmConfig(2, 32, 1, k_unroll=1, vector_width=4, static_k=2048),
++        3: SkinnyGemmConfig(3, 64, 1, k_unroll=1, vector_width=4, static_k=2048),
++        4: SkinnyGemmConfig(4, 128, 2, k_unroll=4, vector_width=4, static_k=2048),
++    },
++}
++
++
++# SM80 Triton Tensor-Core GEMM plans for M=5..128 where cuBLAS uses 64x64 / split-K
++# heuristics (~55-65% HBM utilization) while Triton mma.sync reaches ~80-90% HBM.
++# Tuple format: (min_m, max_m, split_k, transposed, block_m, block_n, block_k, num_warps, num_stages)
++_Sm80TcEntry = tuple[int, int, int, bool, int, int, int, int, int]
++_SM80_TC_GEMM_PLANS: dict[tuple[int, int], tuple[_Sm80TcEntry, ...]] = {
++    (12288, 2048): (
++        (5, 16, 1, False, 16, 32, 64, 2, 3),
++        (17, 32, 1, False, 32, 64, 64, 2, 3),
++        (33, 64, 1, True, 64, 64, 64, 4, 3),
++        (65, 128, 1, False, 64, 128, 64, 8, 3),
++    ),
++    (9856, 2048): (
++        (5, 16, 1, False, 16, 64, 128, 4, 3),
++        (17, 32, 1, False, 32, 64, 64, 2, 4),
++        (33, 64, 1, False, 64, 64, 64, 4, 3),
++        (65, 128, 1, True, 64, 128, 64, 4, 3),
++    ),
++    (10240, 2048): (
++        (5, 16, 1, False, 16, 32, 64, 2, 4),
++        (17, 32, 1, False, 32, 64, 64, 2, 4),
++        (33, 64, 1, True, 64, 64, 64, 4, 3),
++        (65, 128, 1, True, 64, 128, 64, 4, 3),
++    ),
++    (2048, 4096): (
++        (5, 16, 1, True, 16, 32, 128, 4, 4),
++        (17, 32, 1, False, 32, 32, 128, 4, 4),
++        (33, 48, 4, True, 64, 64, 128, 4, 3),
++    ),
++    (1024, 2048): (
++        (5, 16, 4, True, 16, 64, 128, 2, 4),
++        (17, 32, 4, True, 32, 64, 128, 4, 4),
++        (33, 48, 4, True, 64, 64, 128, 4, 4),
++        (49, 64, 4, False, 64, 64, 64, 4, 4),
++    ),
++    # Shared-expert down projection (M=1..16 hits CuteSkinnyGemm, M=17..128 hits TC).
++    (2048, 512): (
++        (17, 24, 1, False, 32, 32, 64, 2, 4),
++        (25, 32, 1, True, 32, 32, 64, 2, 4),
++        (33, 48, 1, False, 64, 32, 64, 2, 4),
++        (49, 64, 1, True, 64, 32, 64, 2, 4),
++        (65, 128, 1, False, 64, 64, 64, 4, 4),
++    ),
++    # MoE router gate (M=1..16 hits CuteSkinnyGemm, M=17..128 hits TC).
++    (256, 2048): (
++        (17, 24, 8, False, 32, 32, 128, 8, 4),
++        (25, 32, 4, True, 32, 32, 128, 2, 4),
++        (33, 48, 8, False, 64, 32, 128, 4, 4),
++        (49, 64, 8, False, 64, 32, 64, 4, 4),
++        (65, 96, 4, False, 64, 32, 128, 4, 3),
++        (97, 128, 4, True, 64, 32, 128, 4, 4),
++    ),
++    # GDN fused B/A projection (M=1..16 hits CuteSkinnyGemm, M=17..128 hits TC).
++    (64, 2048): (
++        (17, 24, 4, False, 32, 32, 128, 2, 4),
++        (25, 32, 8, False, 32, 32, 128, 4, 4),
++        (33, 48, 8, True, 64, 32, 128, 4, 4),
++        (49, 64, 8, False, 64, 32, 128, 4, 4),
++        (65, 96, 8, True, 64, 32, 128, 8, 3),
++        (97, 128, 8, False, 64, 32, 128, 4, 4),
++    ),
++    (248320, 2048): (
++        (5, 16, 1, False, 16, 128, 128, 4, 4),
++        (17, 32, 1, False, 32, 128, 128, 8, 4),
++        (33, 64, 1, False, 64, 128, 128, 4, 3),
++    ),
++    # DFlash2 projections: fc, down, qkv, o_proj, grouped_conv kernel_projection.
++    (2048, 10240): (
++        (5, 16, 4, True, 16, 64, 128, 2, 3),
++        (17, 32, 2, True, 32, 64, 128, 4, 4),
++        (33, 48, 2, True, 64, 64, 128, 4, 4),
++        (49, 64, 2, False, 64, 64, 128, 4, 4),
++    ),
++    (2048, 6144): (
++        (5, 16, 4, True, 16, 64, 128, 4, 4),
++        (17, 32, 4, True, 32, 64, 128, 4, 3),
++        (33, 48, 2, True, 64, 64, 128, 4, 4),
++    ),
++    (2560, 2048): (
++        (5, 16, 1, False, 16, 64, 128, 4, 4),
++        (17, 32, 1, True, 32, 64, 128, 4, 4),
++    ),
++    (2048, 2048): (
++        (5, 8, 4, False, 16, 32, 64, 2, 4),
++        (9, 16, 1, True, 16, 32, 128, 2, 4),
++        (17, 32, 1, True, 32, 32, 128, 4, 4),
++        (96, 128, 4, False, 64, 64, 64, 2, 3),
++    ),
++    (512, 2048): (
++        (5, 8, 4, False, 16, 32, 128, 4, 4),
++        (9, 16, 4, True, 16, 32, 128, 4, 3),
++        (17, 32, 4, False, 32, 32, 128, 2, 4),
++        (33, 64, 4, False, 64, 32, 128, 4, 4),
++        (65, 128, 4, False, 64, 64, 64, 4, 4),
++    ),
++}
++
++
++@triton.jit
++def _sm80_tc_gemm_kernel(
++    x_ptr,
++    w_ptr,
++    y_ptr,
++    M,
++    N,
++    K,
++    stride_xm,
++    stride_xk,
++    stride_wn,
++    stride_wk,
++    stride_ym,
++    stride_yn,
++    BLOCK_M: tl.constexpr,
++    BLOCK_N: tl.constexpr,
++    BLOCK_K: tl.constexpr,
++    SPLIT_K: tl.constexpr,
++    TRANSPOSED: tl.constexpr,
++) -> None:
++    pid_n = tl.program_id(0)
++    pid_m = tl.program_id(1)
++    pid_k = tl.program_id(2)
++
++    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
++    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
++    offs_k = tl.arange(0, BLOCK_K)
++    mask_m = offs_m < M
++    mask_n = offs_n < N
++
++    num_k = tl.cdiv(K, BLOCK_K)
++    k_per_split = tl.cdiv(num_k, SPLIT_K)
++    k_begin = pid_k * k_per_split
++    k_end = tl.minimum(k_begin + k_per_split, num_k)
++
++    if TRANSPOSED:
++        acc = tl.zeros((BLOCK_N, BLOCK_M), dtype=tl.float32)
++        for k_idx in range(k_begin, k_end):
++            k_offs = k_idx * BLOCK_K + offs_k
++            w = tl.load(
++                w_ptr + offs_n[:, None] * stride_wn + k_offs[None, :] * stride_wk,
++                mask=mask_n[:, None] & (k_offs[None, :] < K),
++                other=0.0,
++                eviction_policy="evict_first",
++            )
++            x = tl.load(
++                x_ptr + offs_m[None, :] * stride_xm + k_offs[:, None] * stride_xk,
++                mask=mask_m[None, :] & (k_offs[:, None] < K),
++                other=0.0,
++            )
++            acc = tl.dot(w, x, acc)
++        if SPLIT_K == 1:
++            tl.store(
++                y_ptr + offs_m[None, :].to(tl.int64) * stride_ym + offs_n[:, None] * stride_yn,
++                acc.to(y_ptr.dtype.element_ty),
++                mask=mask_n[:, None] & mask_m[None, :],
++            )
++        else:
++            tl.store(
++                y_ptr
++                + pid_k.to(tl.int64) * (M * N)
++                + offs_m[None, :].to(tl.int64) * stride_ym
++                + offs_n[:, None] * stride_yn,
++                acc,
++                mask=mask_n[:, None] & mask_m[None, :],
++            )
++    else:
++        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
++        for k_idx in range(k_begin, k_end):
++            k_offs = k_idx * BLOCK_K + offs_k
++            x = tl.load(
++                x_ptr + offs_m[:, None] * stride_xm + k_offs[None, :] * stride_xk,
++                mask=mask_m[:, None] & (k_offs[None, :] < K),
++                other=0.0,
++            )
++            w = tl.load(
++                w_ptr + offs_n[:, None] * stride_wn + k_offs[None, :] * stride_wk,
++                mask=mask_n[:, None] & (k_offs[None, :] < K),
++                other=0.0,
++                eviction_policy="evict_first",
++            )
++            acc = tl.dot(x, tl.trans(w), acc)
++        if SPLIT_K == 1:
++            tl.store(
++                y_ptr + offs_m[:, None].to(tl.int64) * stride_ym + offs_n[None, :] * stride_yn,
++                acc.to(y_ptr.dtype.element_ty),
++                mask=mask_m[:, None] & mask_n[None, :],
++            )
++        else:
++            tl.store(
++                y_ptr
++                + pid_k.to(tl.int64) * (M * N)
++                + offs_m[:, None].to(tl.int64) * stride_ym
++                + offs_n[None, :] * stride_yn,
++                acc,
++                mask=mask_m[:, None] & mask_n[None, :],
++            )
++
++
++@triton.jit
++def _sm80_tc_splitk_reduce_kernel(
++    partials_ptr,
++    out_ptr,
++    numel,
++    SPLIT_K: tl.constexpr,
++    BLOCK: tl.constexpr,
++) -> None:
++    pid = tl.program_id(0).to(tl.int64)
++    offs = pid * BLOCK + tl.arange(0, BLOCK)
++    mask = offs < numel
++    acc = tl.zeros((BLOCK,), dtype=tl.float32)
++    for k in tl.static_range(SPLIT_K):
++        acc += tl.load(partials_ptr + k * numel + offs, mask=mask, other=0.0)
++    tl.store(out_ptr + offs, acc.to(out_ptr.dtype.element_ty), mask=mask)
++
++
++@triton.jit
++def _sm80_splitk_reduce_silu_mul_kernel(
++    part_ptr,
++    out_ptr,
++    M,
++    HALF_N: tl.constexpr,
++    SPLIT_K: tl.constexpr,
++    BLOCK_N: tl.constexpr,
++) -> None:
++    """Fused split-K reduce + silu(gate) * up for shared-expert gate_up_proj."""
++    row = tl.program_id(0).to(tl.int64)
++    offs = tl.arange(0, BLOCK_N)
++    mask = offs < HALF_N
++    N = 2 * HALF_N
++    stride_k = M * N
++    base_g = row * N + offs
++    base_u = row * N + HALF_N + offs
++    acc_g = tl.zeros((BLOCK_N,), dtype=tl.float32)
++    acc_u = tl.zeros((BLOCK_N,), dtype=tl.float32)
++    for k in tl.static_range(SPLIT_K):
++        acc_g += tl.load(part_ptr + k * stride_k + base_g, mask=mask, other=0.0)
++        acc_u += tl.load(part_ptr + k * stride_k + base_u, mask=mask, other=0.0)
++    # Match unfused BF16 boundary before silu_and_mul.
++    g_f = acc_g.to(out_ptr.dtype.element_ty).to(tl.float32)
++    u_f = acc_u.to(out_ptr.dtype.element_ty).to(tl.float32)
++    val = (g_f * tl.sigmoid(g_f)) * u_f
++    tl.store(out_ptr + row * HALF_N + offs, val.to(out_ptr.dtype.element_ty), mask=mask)
++
++
++def _run_sm80_tc_gemm(
++    x: torch.Tensor,
++    w: torch.Tensor,
++    entry: _Sm80TcEntry,
++) -> torch.Tensor:
++    _, _, sk, tr, bm, bn, bk, nw, ns = entry
++    M, K = x.shape
++    N = w.shape[0]
++    if sk == 1:
++        y = torch.empty((M, N), dtype=x.dtype, device=x.device)
++        grid = (triton.cdiv(N, bn), triton.cdiv(M, bm), 1)
++        _sm80_tc_gemm_kernel[grid](
++            x,
++            w,
++            y,
++            M,
++            N,
++            K,
++            x.stride(0),
++            x.stride(1),
++            w.stride(0),
++            w.stride(1),
++            y.stride(0),
++            y.stride(1),
++            BLOCK_M=bm,
++            BLOCK_N=bn,
++            BLOCK_K=bk,
++            SPLIT_K=1,
++            TRANSPOSED=tr,
++            num_warps=nw,
++            num_stages=ns,
++        )
++        return y
++    partials = torch.empty((sk, M, N), dtype=torch.float32, device=x.device)
++    grid = (triton.cdiv(N, bn), triton.cdiv(M, bm), sk)
++    _sm80_tc_gemm_kernel[grid](
++        x,
++        w,
++        partials,
++        M,
++        N,
++        K,
++        x.stride(0),
++        x.stride(1),
++        w.stride(0),
++        w.stride(1),
++        N,
++        1,
++        BLOCK_M=bm,
++        BLOCK_N=bn,
++        BLOCK_K=bk,
++        SPLIT_K=sk,
++        TRANSPOSED=tr,
++        num_warps=nw,
++        num_stages=ns,
++    )
++    y = torch.empty((M, N), dtype=x.dtype, device=x.device)
++    numel = M * N
++    _sm80_tc_splitk_reduce_kernel[(triton.cdiv(numel, 512),)](
++        partials,
++        y,
++        numel,
++        SPLIT_K=sk,
++        BLOCK=512,
++        num_warps=4,
++    )
++    return y
++
+ QWEN4_EXP_SM103_GEMM_PLANS: dict[tuple[int, int], dict[int, SkinnyGemmConfig]] = {
+     # GDN fused QKVZ projection, TP=4.
+     (4096, 2560): {
+@@ -436,6 +866,7 @@
+     (10, 0): QWEN4_EXP_SM100_GEMM_PLANS,
+     (9, 0): QWEN4_EXP_SM90_GEMM_PLANS,
+     (12, 1): QWEN4_EXP_SM121_GEMM_PLANS,
++    (8, 0): QWEN4_EXP_SM80_GEMM_PLANS,
+ }
+ 
+ 
+@@ -483,17 +914,37 @@
+ 
+ 
+ def _qwen4_exp_low_latency_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+-    plans = QWEN4_EXP_GEMM_PLANS_BY_CAPABILITY.get(
+-        current_platform.get_device_capability(), {}
+-    )
+-    plan = plans.get((weight.shape[0], weight.shape[1]))
+-    config = None if plan is None else plan.get(x.shape[0])
++    cap = current_platform.get_device_capability()
++    plans = QWEN4_EXP_GEMM_PLANS_BY_CAPABILITY.get(cap, {})
++    shape = (weight.shape[0], weight.shape[1])
++    plan = plans.get(shape)
++    m = x.shape[0]
++    config = None if plan is None else plan.get(m)
+     if (
+         config is not None
+         and _runtime_ok(x, weight, config)
+         and shape_dynamic_skinny_gemm.is_available()
+     ):
+         return shape_dynamic_skinny_gemm(x, weight, config)
++    if (
++        cap == (8, 0)
++        and m >= 5
++        and not envs.VLLM_BATCH_INVARIANT
++        and x.dim() == 2
++        and x.stride(1) == 1
++        and _is_packed_row_major(weight)
++        and x.dtype == torch.bfloat16
++        and weight.dtype == torch.bfloat16
++        and x.is_cuda
++        and weight.is_cuda
++        and x.device == weight.device
++        and x.shape[1] == weight.shape[1]
++    ):
++        tc_entries = _SM80_TC_GEMM_PLANS.get(shape)
++        if tc_entries is not None:
++            for entry in tc_entries:
++                if entry[0] <= m <= entry[1]:
++                    return _run_sm80_tc_gemm(x, weight, entry)
+     return torch.nn.functional.linear(x, weight)
+ 
+ 
+@@ -510,16 +961,108 @@
+ )
+ 
+ 
++def _qwen4_exp_sm80_shared_gateup_silu(
++    x: torch.Tensor, weight: torch.Tensor
++) -> torch.Tensor:
++    """SM80 fused shared-expert gate_up_proj (1024x2048) + silu_and_mul for M=3..128.
++
++    Falls back to low_latency_gemm + silu_and_mul for M=1..2 (CuteSkinnyGemm)
++    or M>128 (cuBLAS prefill).
++    """
++    m = x.shape[0]
++    n = weight.shape[0]
++    half_n = n // 2
++    if (
++        3 <= m <= 128
++        and n == 1024
++        and weight.shape[1] == 2048
++        and not envs.VLLM_BATCH_INVARIANT
++        and x.dim() == 2
++        and x.stride(1) == 1
++        and _is_packed_row_major(weight)
++        and x.dtype == torch.bfloat16
++        and weight.dtype == torch.bfloat16
++        and x.is_cuda
++        and weight.is_cuda
++        and current_platform.get_device_capability() == (8, 0)
++    ):
++        if m <= 4:
++            sk, bm, nw = 4, 16, 2
++        elif m <= 8:
++            sk, bm, nw = 4, 16, 4
++        elif m <= 16:
++            sk, bm, nw = 4, 16, 2
++        elif m <= 32:
++            sk, bm, nw = 4, 32, 4
++        elif m <= 64:
++            sk, bm, nw = 4, 64, 4
++        else:
++            sk, bm, nw = 2, 64, 4
++        bn, bk, ns = 64, 128, 4
++        parts = torch.empty((sk, m, n), dtype=torch.float32, device=x.device)
++        grid = (triton.cdiv(n, bn), triton.cdiv(m, bm), sk)
++        _sm80_tc_gemm_kernel[grid](
++            x,
++            weight,
++            parts,
++            m,
++            n,
++            2048,
++            x.stride(0),
++            x.stride(1),
++            weight.stride(0),
++            weight.stride(1),
++            n,
++            1,
++            BLOCK_M=bm,
++            BLOCK_N=bn,
++            BLOCK_K=bk,
++            SPLIT_K=sk,
++            TRANSPOSED=True,
++            num_warps=nw,
++            num_stages=ns,
++        )
++        out = torch.empty((m, half_n), dtype=x.dtype, device=x.device)
++        _sm80_splitk_reduce_silu_mul_kernel[(m,)](
++            parts,
++            out,
++            m,
++            HALF_N=half_n,
++            SPLIT_K=sk,
++            BLOCK_N=triton.next_power_of_2(half_n),
++            num_warps=4,
++        )
++        return out
++    gu = _qwen4_exp_low_latency_gemm(x, weight)
++    out = torch.empty((m, half_n), dtype=x.dtype, device=x.device)
++    torch.ops._C.silu_and_mul(out, gu)
++    return out
++
++
++def _qwen4_exp_sm80_shared_gateup_silu_fake(
++    x: torch.Tensor, weight: torch.Tensor
++) -> torch.Tensor:
++    return x.new_empty((*x.shape[:-1], weight.shape[0] // 2))
++
++
++direct_register_custom_op(
++    op_name="qwen4_exp_sm80_shared_gateup_silu",
++    op_func=_qwen4_exp_sm80_shared_gateup_silu,
++    fake_impl=_qwen4_exp_sm80_shared_gateup_silu_fake,
++)
++
++
+ def enable_qwen4_exp_low_latency_gemm(
+     module: nn.Module,
+     dtype: torch.dtype,
+ ) -> None:
+-    plans = QWEN4_EXP_GEMM_PLANS_BY_CAPABILITY.get(
+-        current_platform.get_device_capability(), {}
+-    )
+-    if dtype != torch.bfloat16 or not plans:
++    cap = current_platform.get_device_capability()
++    plans = QWEN4_EXP_GEMM_PLANS_BY_CAPABILITY.get(cap, {})
++    tc_plans = _SM80_TC_GEMM_PLANS if cap == (8, 0) else {}
++    if dtype != torch.bfloat16 or (not plans and not tc_plans):
+         return
+-    if not shape_dynamic_skinny_gemm.is_available():
++    skinny_ok = shape_dynamic_skinny_gemm.is_available()
++    if not skinny_ok and not tc_plans:
+         return
+ 
+     warmup_configs: set[SkinnyGemmConfig] = set()
+@@ -537,14 +1080,17 @@
+         weight = getattr(child, "weight", None)
+         if weight is None or weight.dim() != 2:
+             continue
+-        plan = plans.get((weight.shape[0], weight.shape[1]))
+-        if plan is None:
++        shape = (weight.shape[0], weight.shape[1])
++        plan = plans.get(shape) if skinny_ok else None
++        tc_plan = tc_plans.get(shape)
++        if plan is None and tc_plan is None:
+             continue
+         if is_linear:
+             child.quant_method = Qwen4ExpLowLatencyLinearMethod()
+         else:
+             child.quant_method = Qwen4ExpLowLatencyEmbeddingMethod()
+-        warmup_configs.update(plan.values())
++        if plan is not None:
++            warmup_configs.update(plan.values())
+ 
+     if warmup_configs:
+         shape_dynamic_skinny_gemm.request_warmup_configs(dtype, warmup_configs)
+--- a/vllm/models/qwen4_exp/nvidia/model.py
++++ b/vllm/models/qwen4_exp/nvidia/model.py
+@@ -5,6 +5,7 @@
+ from collections.abc import Iterable
+ from itertools import islice
+ 
++import os
+ import torch
+ from torch import nn
+ from transformers import Qwen4ExpConfig, Qwen4ExpTextConfig
+@@ -16,6 +17,7 @@
+ from vllm.forward_context import get_forward_context, is_forward_context_available
+ from vllm.model_executor.layers.fusion.fused_act_quant import maybe_fused_act_quant
+ from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
++from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+ from vllm.model_executor.layers.logits_processor import LogitsProcessor
+ from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
+     QwenGatedDeltaNetAttention,
+@@ -45,6 +47,10 @@
+     SupportsReplaySSM,
+     _require_is_multimodal,
+ )
++from vllm.model_executor.models.interfaces import (  # [t2w-dflash-taps]
++    EagleModelMixin,
++    SupportsEagle3,
++)
+ from vllm.model_executor.models.qwen3_5 import (
+     Qwen3_5ForConditionalGeneration,
+     Qwen3_5Model,
+@@ -80,6 +86,7 @@
+ )
+ from vllm.multimodal import MULTIMODAL_REGISTRY
+ from vllm.multimodal.inputs import MultiModalFeatureSpec
++from vllm.platforms import current_platform
+ from vllm.sequence import IntermediateTensors
+ from vllm.tokenizers.registry import cached_tokenizer_from_config
+ from vllm.utils.torch_utils import aux_stream, current_stream
+@@ -206,6 +213,22 @@
+             self.experts.moe_config.skip_final_all_reduce = False
+         config = vllm_config.model_config.hf_text_config
+         self.n_shared_experts = int(config.shared_expert_intermediate_size > 0)
++        self._sm80_fused_shared_gateup = (
++            self.defer_shared_add
++            and self.shared_expert is not None
++            and current_platform.get_device_capability() == (8, 0)
++            and isinstance(
++                self.shared_expert.gate_up_proj.quant_method,
++                UnquantizedLinearMethod,
++            )
++            and isinstance(
++                self.shared_expert.down_proj.quant_method,
++                UnquantizedLinearMethod,
++            )
++            and self.shared_expert.gate_up_proj.bias is None
++            and tuple(self.shared_expert.gate_up_proj.weight.shape) == (1024, 2048)
++            and self.shared_expert.gate_up_proj.weight.dtype == torch.bfloat16
++        )
+ 
+     def _run_shared_expert_outside_moe(self, vllm_config: VllmConfig) -> bool:
+         # TP1 only: at larger TP the MoE runner all-reduces the routed and
+@@ -227,8 +250,13 @@
+         self, x: torch.Tensor
+     ) -> tuple[torch.Tensor, torch.Tensor]:
+         mlp = self.shared_expert
+-        gate_up, _ = mlp.gate_up_proj(x)
+-        out = maybe_fused_act_quant(mlp.act_fn, gate_up, mlp.down_proj)
++        if self._sm80_fused_shared_gateup and not envs.VLLM_BATCH_INVARIANT:
++            out = torch.ops.vllm.qwen4_exp_sm80_shared_gateup_silu(
++                x, mlp.gate_up_proj.weight
++            )
++        else:
++            gate_up, _ = mlp.gate_up_proj(x)
++            out = maybe_fused_act_quant(mlp.act_fn, gate_up, mlp.down_proj)
+         out, _ = mlp.down_proj(out)
+         gate, _ = mlp.expert_gate(x)
+         return out, gate
+@@ -265,6 +293,24 @@
+     return config.indexer_budget // config.indexer_compress_ratio
+ 
+ 
++# [t2w-dflash-taps] DFlash/EAGLE3 aux hidden-state tap
++_T2W_TAP_MODE = os.environ.get("QWEN4_DFLASH_TAP", "mix")
++
++
++def _t2w_aux_tap(
++    block_input: torch.Tensor, hyper_hidden: torch.Tensor, hc_count: int
++) -> torch.Tensor:
++    if _T2W_TAP_MODE == "streams_mean":
++        return (
++            hyper_hidden.unflatten(-1, (hc_count, -1))
++            .float()
++            .mean(dim=-2)
++            .to(block_input.dtype)
++        )
++    # clone: block_input can live in a fused-kernel workspace reused later.
++    return block_input.clone()
++
++
+ class Qwen4ExpDecoderLayer(nn.Module):
+     def __init__(
+         self,
+@@ -374,6 +420,7 @@
+         input_ids: torch.Tensor | None,
+         query_start_loc: torch.Tensor | None,
+         ngram_context: torch.Tensor | None,
++        aux_out: list[torch.Tensor] | None = None,  # [t2w-dflash-taps]
+     ) -> tuple[torch.Tensor, BlockOutput, torch.Tensor]:
+         if prev_block_output is None:
+             assert prev_injection is None
+@@ -407,6 +454,10 @@
+         if self.use_hc_sequence_parallel:
+             # Positions retain the full token axis for both text and MRoPE inputs.
+             block_input = sp_all_gather(block_input)[: positions.shape[-1]]
++        if aux_out is not None:  # [t2w-dflash-taps]
++            aux_out.append(
++                _t2w_aux_tap(block_input, hidden_states, self.config.hc_count)
++            )
+         if self.layer_type == "linear_attention":
+             attn_out = self.linear_attn(hidden_states=block_input)
+         elif self.layer_type in _QSA_LAYER_TYPES:
+@@ -490,7 +541,7 @@
+             moe.experts.update_expert_map()
+ 
+ 
+-class Qwen4ExpModel(nn.Module):
++class Qwen4ExpModel(nn.Module, EagleModelMixin):  # [t2w-dflash-taps]
+     hf_to_vllm_mapper = Qwen3_5Model.hf_to_vllm_mapper | _EXTRA_WEIGHTS_MAPPER
+ 
+     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+@@ -670,6 +721,7 @@
+                 query_start_loc,
+                 ngram_context,
+             )
++        aux_hidden_states: list[torch.Tensor] = []  # [t2w-dflash-taps]
+         for layer_idx, layer in islice(
+             enumerate(self.layers), self.start_layer, self.end_layer
+         ):
+@@ -689,6 +741,11 @@
+                 input_ids=input_ids,
+                 query_start_loc=query_start_loc,
+                 ngram_context=ngram_context,
++                aux_out=(  # [t2w-dflash-taps]
++                    aux_hidden_states
++                    if layer_idx in self.aux_hidden_state_layers
++                    else None
++                ),
+             )
+             if deepstack_input_embeds is not None and layer_idx < len(
+                 deepstack_input_embeds
+@@ -756,6 +813,8 @@
+             # this tensor is needed by the final mixer regardless).
+             num_tokens = multi_hidden.shape[0]
+             self._mtp_hidden_buffer[:num_tokens].copy_(multi_hidden)
++        if aux_hidden_states:  # [t2w-dflash-taps]
++            return sample_hidden_states, aux_hidden_states
+         return sample_hidden_states
+ 
+     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+@@ -812,6 +871,7 @@
+     Qwen4ExpMixtureOfExperts,
+     IsHybrid,
+     SupportsReplaySSM,
++    SupportsEagle3,  # [t2w-dflash-taps]
+ ):
+     # The QSA indexer is not listed: quant configs read this mapping before the
+     # model is built, and `Qwen4ExpQSAAttention` fuses `indexer.index_qk_proj`
+--- a/vllm/models/qwen4_exp/nvidia/ops/cute_dsl/_hc_down_silu_fma.py
++++ b/vllm/models/qwen4_exp/nvidia/ops/cute_dsl/_hc_down_silu_fma.py
+@@ -41,6 +41,7 @@
+         prefetch_pdl_weights: bool = False,
+         rank: int = 320,
+         hc: int = 4,
++        use_pdl: bool = True,
+     ):
+         self.threadblock_size = threadblock_size
+         self.main_vec_width = main_vec_width
+@@ -48,6 +49,7 @@
+         self.prefetch_pdl_weights = prefetch_pdl_weights
+         self.rank = rank
+         self.hc = hc
++        self.use_pdl = use_pdl
+         self.num_warps = threadblock_size // cute.arch.WARP_SIZE
+         self._init_k_tiles(k)
+         self.main_prefetch_tiles = min(self.main_tiles, 8)
+@@ -196,7 +198,7 @@
+             block=[self.threadblock_size, 1, 1],
+             smem=M * 4 * self.num_warps,
+             stream=stream,
+-            use_pdl=True,
++            use_pdl=self.use_pdl,
+             min_blocks_per_mp=1,
+         )
+ 
+@@ -251,7 +253,8 @@
+                 for tile in cutlass.range_constexpr(prefetch_tiles):
+                     cute.autovec_copy(tB[None, tile], prefetched_b[tile, None])
+ 
+-        cute.arch.griddepcontrol_wait()
++        if const_expr(self.use_pdl):
++            cute.arch.griddepcontrol_wait()
+ 
+         # 128-bit vectorized main loop
+         if const_expr(k_main_elems > 0):
+@@ -307,7 +310,7 @@
+         smem_red_layout = cute.make_layout((M, num_warps), stride=(num_warps, 1))
+         smem = cutlass.utils.SmemAllocator()
+         sm = smem.allocate_tensor(cutlass.Float32, smem_red_layout, byte_alignment=16)
+-        with cute.arch.elect_one():
++        if cute.arch.lane_idx() == 0:
+             for m in cutlass.range_constexpr(M):
+                 sm[m, wid] = acc[m]
+ 
+@@ -331,4 +334,5 @@
+                     gC[m, n_idx] = (z * _sigmoid_f32(z)).to(cutlass.BFloat16)
+                 else:
+                     gC[m, n_idx] = x_bf16
+-        cute.arch.griddepcontrol_launch_dependents()
++        if const_expr(self.use_pdl):
++            cute.arch.griddepcontrol_launch_dependents()
+--- a/vllm/models/qwen4_exp/nvidia/ops/cute_dsl/hc_down_silu.py
++++ b/vllm/models/qwen4_exp/nvidia/ops/cute_dsl/hc_down_silu.py
+@@ -53,6 +53,8 @@
+         self._warmup_registered = False
+ 
+     def dispatch(self, m: int) -> CompileKey:
++        if not current_platform.has_device_capability(90):
++            return ("fma", m, self.k, 128)
+         if m <= 4 or self.k < 2048:
+             return ("fma", m, self.k, 128)
+         return ("mma", *_SM100F_TUNED_SPLITK[m])
+@@ -89,9 +91,11 @@
+             gemm = HcDownSiluFma(
+                 k=K,
+                 threadblock_size=threadblock_size,
+-                prefetch_pdl_weights=self._prefetch_pdl_weights,
++                prefetch_pdl_weights=self._prefetch_pdl_weights
++                and current_platform.is_arch_support_pdl(),
+                 rank=self.rank,
+                 hc=self.hc,
++                use_pdl=current_platform.is_arch_support_pdl(),
+             )
+             extra_args = (M, K, 1)  # runtime N placeholder
+             options = "--enable-tvm-ffi --ptxas-options -maxrregcount=64"
+@@ -192,7 +196,12 @@
+         LoRA activations [M, rank] and injection logits [M, hc].
+ 
+     """
+-    kernel = _get_kernel(rank, hc, weight.shape[1], x.shape[0] == 1)
++    kernel = _get_kernel(
++        rank,
++        hc,
++        weight.shape[1],
++        x.shape[0] == 1 and current_platform.is_arch_support_pdl(),
++    )
+     output = kernel(x, weight)
+     return output[:, :rank], output[:, rank : rank + hc]
+ 
+@@ -210,12 +219,16 @@
+         k: Input feature size.
+ 
+     """
+-    if not current_platform.has_device_capability(90) or k % 8 != 0:
++    if not current_platform.has_device_capability(80) or k % 8 != 0:
+         return
+-    m_set = {int(m) for m in m_values if 1 <= m <= MAX_FUSED_M}
+-    # M=1 dispatches to the weight-prefetching PDL variant.
+-    _get_kernel(rank, hc, k, True).request_warmup(m_set & {1})
+-    _get_kernel(rank, hc, k).request_warmup(m_set - {1})
++    max_m = 4 if not current_platform.has_device_capability(90) else MAX_FUSED_M
++    m_set = {int(m) for m in m_values if 1 <= m <= max_m}
++    if current_platform.is_arch_support_pdl():
++        # M=1 dispatches to the weight-prefetching PDL variant.
++        _get_kernel(rank, hc, k, True).request_warmup(m_set & {1})
++        _get_kernel(rank, hc, k).request_warmup(m_set - {1})
++    else:
++        _get_kernel(rank, hc, k, False).request_warmup(m_set)
+ 
+ 
+ __all__ = [
+--- a/vllm/models/qwen4_exp/nvidia/ops/hc.py
++++ b/vllm/models/qwen4_exp/nvidia/ops/hc.py
+@@ -373,17 +373,21 @@
+ 
+     Rounds the gate to the input dtype before the sigmoid, as F.linear does.
+     """
++    num_tokens = xn.shape[0]
+     hidden = xn.shape[1] // 4
+     rank = lowrank.shape[1]
+-    out = xn.new_empty(xn.shape[0], hidden)
++    out = xn.new_empty(num_tokens, hidden)
+     block_m, block_n, block_k = 64, 128, 32
+-    grid = (triton.cdiv(xn.shape[0], block_m) * (xn.shape[1] // block_n),)
++    num_warps, num_stages = 4, 4
++    if current_platform.get_device_capability() == (8, 0) and num_tokens >= 256:
++        num_stages = 3
++    grid = (triton.cdiv(num_tokens, block_m) * (xn.shape[1] // block_n),)
+     _hc_up_gate_mix_triton_kernel[grid](
+         lowrank,
+         w_up,
+         xn,
+         out,
+-        xn.shape[0],
++        num_tokens,
+         *lowrank.stride(),
+         *w_up.stride(),
+         *xn.stride(),
+@@ -393,8 +397,8 @@
+         block_m,
+         block_n,
+         block_k,
+-        num_warps=4,
+-        num_stages=4,
++        num_warps=num_warps,
++        num_stages=num_stages,
+     )
+     return out
+ 
+@@ -649,12 +653,167 @@
+     return out, y
+ 
+ 
++@triton.jit
++def _hc_down_splitk_triton_kernel(
++    x_ptr,
++    w_ptr,
++    part_ptr,
++    M,
++    N_COMP,
++    K,
++    stride_xm,
++    stride_xk,
++    stride_wn,
++    stride_wk,
++    BLOCK_M: tl.constexpr,
++    BLOCK_N: tl.constexpr,
++    BLOCK_K: tl.constexpr,
++    SPLIT_K: tl.constexpr,
++) -> None:
++    pid_n = tl.program_id(0)
++    pid_m = tl.program_id(1)
++    pid_k = tl.program_id(2)
++
++    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
++    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
++    offs_k = tl.arange(0, BLOCK_K)
++    mask_n = offs_n < N_COMP
++    mask_m = offs_m < M
++
++    num_k = tl.cdiv(K, BLOCK_K)
++    k_per = tl.cdiv(num_k, SPLIT_K)
++    k0 = pid_k * k_per
++    k1 = tl.minimum(k0 + k_per, num_k)
++
++    acc = tl.zeros((BLOCK_N, BLOCK_M), dtype=tl.float32)
++    for ki in range(k0, k1):
++        ko = ki * BLOCK_K + offs_k
++        w = tl.load(
++            w_ptr + offs_n[:, None] * stride_wn + ko[None, :] * stride_wk,
++            mask=mask_n[:, None] & (ko[None, :] < K),
++            other=0.0,
++            eviction_policy="evict_first",
++        )
++        x = tl.load(
++            x_ptr + offs_m[None, :] * stride_xm + ko[:, None] * stride_xk,
++            mask=mask_m[None, :] & (ko[:, None] < K),
++            other=0.0,
++        )
++        acc = tl.dot(w, x, acc)
++
++    tl.store(
++        part_ptr
++        + pid_k.to(tl.int64) * (M * N_COMP)
++        + offs_m[None, :].to(tl.int64) * N_COMP
++        + offs_n[:, None],
++        acc,
++        mask=mask_n[:, None] & mask_m[None, :],
++    )
++
++
++@triton.jit
++def _hc_down_splitk_reduce_silu_kernel(
++    part_ptr,
++    out_low_ptr,
++    out_inj_ptr,
++    M,
++    N_COMP,
++    RANK: tl.constexpr,
++    HC: tl.constexpr,
++    SPLIT_K: tl.constexpr,
++    BLOCK_N: tl.constexpr,
++) -> None:
++    row = tl.program_id(0).to(tl.int64)
++    offs = tl.arange(0, BLOCK_N)
++    mask = offs < N_COMP
++    acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
++    stride_k = M * N_COMP
++    base = row * N_COMP + offs
++    for k in tl.static_range(SPLIT_K):
++        acc += tl.load(part_ptr + k * stride_k + base, mask=mask, other=0.0)
++    # Preserve unfused BF16 rounding boundary before SiLU
++    val_bf16 = acc.to(out_low_ptr.dtype.element_ty)
++    low_mask = offs < RANK
++    x_f32 = val_bf16.to(tl.float32) / HC
++    silu_val = (x_f32 * tl.sigmoid(x_f32)).to(out_low_ptr.dtype.element_ty)
++    tl.store(out_low_ptr + row * RANK + offs, silu_val, mask=low_mask)
++    inj_mask = (offs >= RANK) & (offs < RANK + HC)
++    tl.store(out_inj_ptr + row * HC + (offs - RANK), val_bf16, mask=inj_mask)
++
++
++def hc_down_silu_triton_supported(
++    w_down: torch.Tensor, rank: int, hc_count: int
++) -> bool:
++    return (
++        current_platform.get_device_capability() == (8, 0)
++        and w_down.dtype == torch.bfloat16
++        and w_down.ndim == 2
++        and w_down.shape[1] % 128 == 0
++        and w_down.shape[0] >= rank + hc_count
++        and rank % 8 == 0
++    )
++
++
++def hc_down_silu_triton(
++    xn: torch.Tensor, w_down: torch.Tensor, rank: int, hc_count: int
++) -> tuple[torch.Tensor, torch.Tensor]:
++    """SM80 fused split-K Tensor-Core HC down+inject GEMM + SiLU reduce."""
++    M, K = xn.shape
++    n_comp = rank + hc_count
++    if M <= 16:
++        bm, sk = 16, 8
++    elif M <= 32:
++        bm, sk = 32, 8
++    elif M <= 64:
++        bm, sk = 64, 8
++    else:
++        bm, sk = 64, 4
++    bn, bk = 32, 128
++    parts = torch.empty((sk, M, n_comp), dtype=torch.float32, device=xn.device)
++    grid = (triton.cdiv(n_comp, bn), triton.cdiv(M, bm), sk)
++    _hc_down_splitk_triton_kernel[grid](
++        xn,
++        w_down,
++        parts,
++        M,
++        n_comp,
++        K,
++        xn.stride(0),
++        xn.stride(1),
++        w_down.stride(0),
++        w_down.stride(1),
++        BLOCK_M=bm,
++        BLOCK_N=bn,
++        BLOCK_K=bk,
++        SPLIT_K=sk,
++        num_warps=4,
++        num_stages=4,
++    )
++    low = torch.empty((M, rank), dtype=xn.dtype, device=xn.device)
++    inj = torch.empty((M, hc_count), dtype=xn.dtype, device=xn.device)
++    _hc_down_splitk_reduce_silu_kernel[(M,)](
++        parts,
++        low,
++        inj,
++        M,
++        n_comp,
++        RANK=rank,
++        HC=hc_count,
++        SPLIT_K=sk,
++        BLOCK_N=triton.next_power_of_2(n_comp),
++        num_warps=4,
++    )
++    return low, inj
++
++
+ __all__ = [
+     "grouped_gemma_rmsnorm",
+     "hc_combine",
+     "hc_combine_norm",
+     "hc_down_silu_sm100",
+     "hc_down_silu_sm100_supported",
++    "hc_down_silu_triton",
++    "hc_down_silu_triton_supported",
+     "hc_gate_mix",
+     "hc_silu",
+ ]
+--- a/vllm/models/qwen4_exp/nvidia/ops/qsa.py
++++ b/vllm/models/qwen4_exp/nvidia/ops/qsa.py
+@@ -655,6 +655,40 @@
+     return 64, 1, 2
+ 
+ 
++def _select_sm80_config(
++    base_programs: int, use_prefill_config: bool, is_fp8: bool
++) -> tuple[int, int, int]:
++    """(block_n, target_splits, num_warps) tuned on sm_80 (CMP 170HX / A100).
++
++    For FP8 (uint8 byte-decode), keeping target_splits=4 (instead of stock 64)
++    avoids 17-way split-K merge overhead and speeds up decode by 2.1x-2.4x.
++    """
++    if is_fp8:
++        if base_programs > 2048:
++            return 128, 1, 4
++        if base_programs <= 8:
++            return 64, 8, 4
++        if base_programs <= 128:
++            return 128, 4, 4
++        return 128, 1, 4
++    # bf16 K/V cache
++    if base_programs > 2048:
++        return 32, 1, 1
++    if base_programs <= 6:
++        return 128, 16, 4
++    if base_programs <= 8:
++        return 32, 16, 4
++    if base_programs <= 16:
++        return 64, 8, 8
++    if base_programs <= 32:
++        return 32, 8, 1
++    if base_programs <= 64:
++        return 128, 1, 4
++    if base_programs <= 128:
++        return 64, 1, 2
++    return 32, 1, 1
++
++
+ def _select_config(
+     num_rows: int,
+     num_kv_heads: int,
+@@ -668,11 +702,15 @@
+     on use_prefill_config (capture-stable: at FULL-graph capture max_query_len is
+     the uniform decode/verify length). This default table was tuned on GB300;
+     sm_120 (RTX PRO 6000 Blackwell) dispatches to _select_sm120_config instead,
+-    sm_90 (Hopper) to _select_sm90_config, and sm_100 (B200/GB200) to
+-    _select_sm100_config.
++    sm_90 (Hopper) to _select_sm90_config, sm_100 (B200/GB200) to
++    _select_sm100_config, and sm_80 (CMP 170HX / A100) to _select_sm80_config.
+     """
+     base_programs = num_rows * num_kv_heads
+-    if _is_sm120():
++    if _is_sm80():
++        BLOCK_N, target_splits, num_warps = _select_sm80_config(
++            base_programs, use_prefill_config, is_fp8
++        )
++    elif _is_sm120():
+         BLOCK_N, target_splits, num_warps = _select_sm120_config(
+             base_programs, use_prefill_config, is_fp8
+         )
+@@ -702,10 +740,6 @@
+         BLOCK_N, target_splits, num_warps = 64, 4, 2
+     else:
+         BLOCK_N, target_splits, num_warps = 64, 1, 2
+-    if is_fp8 and _is_sm80():
+-        # Wider tiles measured faster for the byte-decode path on A100;
+-        # unmeasured on sm_86, which keeps the table's tiles.
+-        BLOCK_N, num_warps = 128, 4
+     num_tiles = triton.cdiv(num_columns, BLOCK_N)
+     # Never more splits than tiles, never empty.
+     num_splits = min(target_splits, num_tiles)
+@@ -834,6 +868,29 @@
+             output_scale,
+             compress_ratio,
+         )
++    if (
++        _is_sm80()
++        and use_prefill_config
++        and valid_counts is None
++        and positions is not None
++        and not torch.cuda.is_current_stream_capturing()
++    ):
++        fast_out = _try_sm80_fast_prefill(
++            q,
++            k_cache,
++            v_cache,
++            indices,
++            positions,
++            block_table,
++            token_to_req,
++            out,
++            output_gate_view,
++            softmax_scale,
++            output_scale,
++            compress_ratio,
++        )
++        if fast_out is not None:
++            return fast_out
+     return _qsa_sparse_paged_splitk(
+         q,
+         k_cache,
+@@ -852,6 +909,439 @@
+     )
+ 
+ 
++@triton.jit(do_not_specialize=["num_rows", "num_cache_blocks", "num_requests"])
++def _qsa_sm80_prefill_kernel(
++    q_ptr,
++    k_cache_ptr,
++    v_cache_ptr,
++    indices_ptr,
++    positions_ptr,
++    block_table_ptr,
++    token_to_req_ptr,
++    output_ptr,
++    output_gate_ptr,
++    softmax_scale,
++    output_scale,
++    stride_q_row,
++    stride_q_head,
++    stride_k_block,
++    stride_k_token,
++    stride_k_head,
++    stride_v_block,
++    stride_v_token,
++    stride_v_head,
++    stride_indices_row,
++    stride_table_req,
++    stride_output_row,
++    stride_output_head,
++    stride_output_gate_row,
++    stride_output_gate_head,
++    num_rows,
++    num_cache_blocks,
++    num_requests,
++    TOPK: tl.constexpr,
++    BLOCK_TOPK: tl.constexpr,
++    COMPRESS_RATIO: tl.constexpr,
++    PAGE_SIZE: tl.constexpr,
++    PAGE_TABLE_WIDTH: tl.constexpr,
++    GROUP_SIZE: tl.constexpr,
++    HEAD_DIM: tl.constexpr,
++    BLOCK_M: tl.constexpr,
++    BLOCK_N: tl.constexpr,
++) -> None:
++    """Dedicated single-split SM80 sparse prefill kernel (1.25x BF16, 1.12x FP8)."""
++    row = tl.program_id(0).to(tl.int64)
++    kv_head = tl.program_id(1)
++    request = tl.load(token_to_req_ptr + row)
++    safe_request = tl.minimum(tl.maximum(request, 0), num_requests - 1)
++    position = tl.load(positions_ptr + row)
++    valid_count = qsa_selection_count(position, BLOCK_TOPK, COMPRESS_RATIO)
++
++    head_offsets = tl.arange(0, BLOCK_M)
++    dim_offsets = tl.arange(0, HEAD_DIM)
++    column_offsets = tl.arange(0, BLOCK_N)
++    first_head = kv_head * GROUP_SIZE
++    query = tl.load(
++        q_ptr
++        + row * stride_q_row
++        + (first_head + head_offsets[:, None]) * stride_q_head
++        + dim_offsets[None, :],
++        mask=head_offsets[:, None] < GROUP_SIZE,
++        other=0.0,
++    )
++    if query.dtype == tl.uint8:
++        query = _maybe_dequant(query)
++
++    max_value = tl.full((BLOCK_M,), -1.0e20, dtype=tl.float32)
++    normalizer = tl.zeros((BLOCK_M,), dtype=tl.float32)
++    accumulator = tl.zeros((BLOCK_M, HEAD_DIM), dtype=tl.float32)
++    score_scale = softmax_scale * 1.4426950408889634
++    tile_end = tl.cdiv(tl.minimum(valid_count, TOPK), BLOCK_N)
++
++    for tile in range(0, tile_end):
++        columns = tile * BLOCK_N + column_offsets
++        selected_token = qsa_selected_tokens(
++            indices_ptr + row * stride_indices_row,
++            position,
++            columns,
++            BLOCK_TOPK,
++            COMPRESS_RATIO,
++        )
++        safe_token = tl.maximum(selected_token, 0)
++        valid = (request >= 0) & (request < num_requests) & (selected_token >= 0)
++        selected_page = safe_token // PAGE_SIZE
++        page_offset = safe_token % PAGE_SIZE
++        valid &= selected_page < PAGE_TABLE_WIDTH
++        physical_page = tl.load(
++            block_table_ptr
++            + safe_request * stride_table_req
++            + tl.minimum(selected_page, PAGE_TABLE_WIDTH - 1),
++            mask=valid,
++            other=-1,
++        )
++        valid &= (physical_page >= 0) & (physical_page < num_cache_blocks)
++        safe_page = tl.maximum(physical_page, 0).to(tl.int64)
++
++        keys = tl.load(
++            k_cache_ptr
++            + safe_page[None, :] * stride_k_block
++            + page_offset[None, :] * stride_k_token
++            + kv_head * stride_k_head
++            + dim_offsets[:, None],
++            mask=valid[None, :],
++            other=0.0,
++        )
++        if keys.dtype != query.dtype:
++            keys = _maybe_dequant(keys)
++        values = tl.load(
++            v_cache_ptr
++            + safe_page[:, None] * stride_v_block
++            + page_offset[:, None] * stride_v_token
++            + kv_head * stride_v_head
++            + dim_offsets[None, :],
++            mask=valid[:, None],
++            other=0.0,
++        )
++        values = _maybe_dequant(values)
++        scores = tl.dot(query, keys)
++        scores *= score_scale
++        scores = tl.where(valid[None, :], scores, -1.0e20)
++        next_max = tl.maximum(max_value, tl.max(scores, axis=1))
++        alpha = tl.math.exp2(max_value - next_max)
++        probabilities = tl.where(
++            valid[None, :], tl.math.exp2(scores - next_max[:, None]), 0.0
++        )
++        accumulator = tl.dot(
++            probabilities.to(values.dtype),
++            values,
++            acc=accumulator * alpha[:, None],
++        )
++        normalizer = normalizer * alpha + tl.sum(probabilities, axis=1)
++        max_value = next_max
++
++    has_values = normalizer > 0
++    inv_normalizer = output_scale / tl.maximum(normalizer, 1.0e-20)
++    normalized_output = tl.where(
++        has_values[:, None], accumulator * inv_normalizer[:, None], 0.0
++    ).to(output_ptr.dtype.element_ty)
++    output_mask = head_offsets[:, None] < GROUP_SIZE
++    output_gate = tl.load(
++        output_gate_ptr
++        + row * stride_output_gate_row
++        + (first_head + head_offsets[:, None]) * stride_output_gate_head
++        + dim_offsets[None, :],
++        mask=output_mask,
++        other=0.0,
++    ).to(tl.float32)
++    normalized_output = normalized_output.to(tl.float32) * tl.sigmoid(output_gate)
++    tl.store(
++        output_ptr
++        + row * stride_output_row
++        + (first_head + head_offsets[:, None]) * stride_output_head
++        + dim_offsets[None, :],
++        normalized_output,
++        mask=output_mask,
++    )
++
++
++@triton.jit(do_not_specialize=["num_rows", "num_cache_blocks", "num_requests"])
++def _qsa_sm80_dense_prefix_kernel(
++    q_ptr,
++    k_cache_ptr,
++    v_cache_ptr,
++    positions_ptr,
++    block_table_ptr,
++    token_to_req_ptr,
++    output_ptr,
++    output_gate_ptr,
++    softmax_scale,
++    output_scale,
++    stride_q_row,
++    stride_q_head,
++    stride_k_block,
++    stride_k_token,
++    stride_k_head,
++    stride_v_block,
++    stride_v_token,
++    stride_v_head,
++    stride_table_req,
++    stride_out_row,
++    stride_out_head,
++    stride_gate_row,
++    stride_gate_head,
++    num_rows,
++    num_cache_blocks,
++    num_requests,
++    PAGE_SIZE: tl.constexpr,
++    PAGE_TABLE_WIDTH: tl.constexpr,
++    GROUP_SIZE: tl.constexpr,
++    HEAD_DIM: tl.constexpr,
++    GROUP_Q: tl.constexpr,
++    BLOCK_N: tl.constexpr,
++) -> None:
++    """Exact dense causal paged attention for contiguous prefix rows with pos < 2048 (2.3x)."""
++    grp = tl.program_id(0)
++    kv_head = tl.program_id(1)
++    row_base = grp * GROUP_Q
++    BLOCK_M: tl.constexpr = GROUP_Q * GROUP_SIZE
++
++    req0 = tl.load(token_to_req_ptr + row_base)
++    valid_req = (req0 >= 0) & (req0 < num_requests)
++    safe_req = tl.minimum(tl.maximum(req0, 0), num_requests - 1)
++    m_offs = tl.arange(0, BLOCK_M)
++    q_local = m_offs // GROUP_SIZE
++    h_local = m_offs % GROUP_SIZE
++    rows_m = row_base + q_local
++    valid_m = rows_m < num_rows
++    first_head = kv_head * GROUP_SIZE
++    dim_offs = tl.arange(0, HEAD_DIM)
++
++    pos_m = tl.load(positions_ptr + rows_m, mask=valid_m, other=-1).to(tl.int32)
++    max_pos = tl.max(pos_m, axis=0)
++
++    q = tl.load(
++        q_ptr
++        + rows_m[:, None].to(tl.int64) * stride_q_row
++        + (first_head + h_local[:, None]) * stride_q_head
++        + dim_offs[None, :],
++        mask=valid_m[:, None],
++        other=0.0,
++    )
++    if q.dtype == tl.uint8:
++        q = _maybe_dequant(q)
++
++    max_val = tl.full((BLOCK_M,), -1.0e20, dtype=tl.float32)
++    norm = tl.zeros((BLOCK_M,), dtype=tl.float32)
++    acc = tl.zeros((BLOCK_M, HEAD_DIM), dtype=tl.float32)
++    score_scale = softmax_scale * 1.4426950408889634
++    col_offs = tl.arange(0, BLOCK_N)
++
++    for k0 in range(0, max_pos + 1, BLOCK_N):
++        tok_id = k0 + col_offs
++        in_range = tok_id <= max_pos
++        sel_page = tok_id // PAGE_SIZE
++        page_off = tok_id % PAGE_SIZE
++        valid_col = valid_req & in_range & (sel_page < PAGE_TABLE_WIDTH)
++        phys_page = tl.load(
++            block_table_ptr
++            + safe_req * stride_table_req
++            + tl.minimum(sel_page, PAGE_TABLE_WIDTH - 1),
++            mask=valid_col,
++            other=-1,
++        )
++        valid_col &= (phys_page >= 0) & (phys_page < num_cache_blocks)
++        safe_page = tl.maximum(phys_page, 0).to(tl.int64)
++
++        keys = tl.load(
++            k_cache_ptr
++            + safe_page[:, None] * stride_k_block
++            + page_off[:, None] * stride_k_token
++            + kv_head * stride_k_head
++            + dim_offs[None, :],
++            mask=valid_col[:, None],
++            other=0.0,
++        )
++        if keys.dtype != q.dtype:
++            keys = _maybe_dequant(keys)
++        values = tl.load(
++            v_cache_ptr
++            + safe_page[:, None] * stride_v_block
++            + page_off[:, None] * stride_v_token
++            + kv_head * stride_v_head
++            + dim_offs[None, :],
++            mask=valid_col[:, None],
++            other=0.0,
++        )
++        values = _maybe_dequant(values)
++        scores = tl.dot(q, tl.trans(keys)) * score_scale
++        allowed = valid_col[None, :] & (tok_id[None, :] <= pos_m[:, None])
++        scores = tl.where(allowed, scores, -1.0e20)
++        next_max = tl.maximum(max_val, tl.max(scores, axis=1))
++        alpha = tl.math.exp2(max_val - next_max)
++        probs = tl.where(allowed, tl.math.exp2(scores - next_max[:, None]), 0.0)
++        acc = tl.dot(probs.to(values.dtype), values, acc=acc * alpha[:, None])
++        norm = norm * alpha + tl.sum(probs, axis=1)
++        max_val = next_max
++
++    inv_norm = output_scale / tl.maximum(norm, 1.0e-20)
++    out = tl.where((norm > 0)[:, None], acc * inv_norm[:, None], 0.0).to(
++        output_ptr.dtype.element_ty
++    )
++    gate = tl.load(
++        output_gate_ptr
++        + rows_m[:, None].to(tl.int64) * stride_gate_row
++        + (first_head + h_local[:, None]) * stride_gate_head
++        + dim_offs[None, :],
++        mask=valid_m[:, None],
++        other=0.0,
++    ).to(tl.float32)
++    out = out.to(tl.float32) * tl.sigmoid(gate)
++    tl.store(
++        output_ptr
++        + rows_m[:, None].to(tl.int64) * stride_out_row
++        + (first_head + h_local[:, None]) * stride_out_head
++        + dim_offs[None, :],
++        out,
++        mask=valid_m[:, None],
++    )
++
++
++def _try_sm80_fast_prefill(
++    q: torch.Tensor,
++    k_cache: torch.Tensor,
++    v_cache: torch.Tensor,
++    indices: torch.Tensor,
++    positions: torch.Tensor,
++    block_table: torch.Tensor,
++    token_to_req: torch.Tensor,
++    out: torch.Tensor,
++    output_gate_view: torch.Tensor,
++    softmax_scale: float,
++    output_scale: float,
++    compress_ratio: int,
++) -> torch.Tensor | None:
++    """SM80 prefill fast-path: exact dense prefix (pos < 2048, 2.3x) + dedicated
++    single-split sparse prefill kernel (1.25x BF16 / 1.12x FP8 even on 100% random tokens)."""
++    num_rows, num_q_heads, head_dim = q.shape
++    num_blocks, page_size, num_kv_heads, _ = k_cache.shape
++    group_size = num_q_heads // num_kv_heads
++    block_topk = indices.shape[1]
++    if (
++        num_rows < 64
++        or compress_ratio != 4
++        or group_size != 8
++        or block_topk != 512
++        or head_dim != 256
++    ):
++        return None
++
++    is_fp8 = k_cache.dtype != torch.bfloat16
++    dense_limit = block_topk * compress_ratio  # 2048: all blocks <= block_topk selected
++    n_dense = 0
++    if bool((token_to_req == token_to_req[0]).all().item()):
++        p0 = int(positions[0].item())
++        p1 = int(positions[-1].item())
++        if (
++            0 <= p0 < dense_limit
++            and (p1 - p0) == (num_rows - 1)
++            and bool((positions[1:] == positions[:-1] + 1).all().item())
++        ):
++            n_dense = min(num_rows, dense_limit - p0)
++
++    if n_dense > 0:
++        gq = 4
++        bn_dense = 128 if is_fp8 else 32
++        _qsa_sm80_dense_prefix_kernel[(triton.cdiv(n_dense, gq), num_kv_heads)](
++            q,
++            k_cache,
++            v_cache,
++            positions,
++            block_table,
++            token_to_req,
++            out,
++            output_gate_view,
++            softmax_scale,
++            output_scale,
++            q.stride(0),
++            q.stride(1),
++            k_cache.stride(0),
++            k_cache.stride(1),
++            k_cache.stride(2),
++            v_cache.stride(0),
++            v_cache.stride(1),
++            v_cache.stride(2),
++            block_table.stride(0),
++            out.stride(0),
++            out.stride(1),
++            output_gate_view.stride(0),
++            output_gate_view.stride(1),
++            n_dense,
++            num_blocks,
++            block_table.shape[0],
++            PAGE_SIZE=page_size,
++            PAGE_TABLE_WIDTH=block_table.shape[1],
++            GROUP_SIZE=group_size,
++            HEAD_DIM=head_dim,
++            GROUP_Q=gq,
++            BLOCK_N=bn_dense,
++            num_warps=4,
++            num_stages=2,
++        )
++
++    n_sparse = num_rows - n_dense
++    if n_sparse > 0:
++        q_s = q[n_dense:] if n_dense else q
++        idx_s = indices[n_dense:] if n_dense else indices
++        pos_s = positions[n_dense:] if n_dense else positions
++        t2r_s = token_to_req[n_dense:] if n_dense else token_to_req
++        out_s = out[n_dense:] if n_dense else out
++        gate_s = output_gate_view[n_dense:] if n_dense else output_gate_view
++        selection_width = qsa_selection_width(block_topk, compress_ratio)
++        bn_sp, nw_sp = (128, 4) if is_fp8 else (32, 1)
++        _qsa_sm80_prefill_kernel[(n_sparse, num_kv_heads)](
++            q_s,
++            k_cache,
++            v_cache,
++            idx_s,
++            pos_s,
++            block_table,
++            t2r_s,
++            out_s,
++            gate_s,
++            softmax_scale,
++            output_scale,
++            q_s.stride(0),
++            q_s.stride(1),
++            k_cache.stride(0),
++            k_cache.stride(1),
++            k_cache.stride(2),
++            v_cache.stride(0),
++            v_cache.stride(1),
++            v_cache.stride(2),
++            idx_s.stride(0),
++            block_table.stride(0),
++            out_s.stride(0),
++            out_s.stride(1),
++            gate_s.stride(0),
++            gate_s.stride(1),
++            n_sparse,
++            num_blocks,
++            block_table.shape[0],
++            TOPK=selection_width,
++            BLOCK_TOPK=block_topk,
++            COMPRESS_RATIO=compress_ratio,
++            PAGE_SIZE=page_size,
++            PAGE_TABLE_WIDTH=block_table.shape[1],
++            GROUP_SIZE=group_size,
++            HEAD_DIM=head_dim,
++            BLOCK_M=triton.next_power_of_2(group_size),
++            BLOCK_N=bn_sp,
++            num_warps=nw_sp,
++            num_stages=2,
++        )
++    return out
++
++
+ def _qsa_sparse_paged_splitk(
+     q: torch.Tensor,
+     k_cache: torch.Tensor,
