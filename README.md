@@ -43,6 +43,7 @@ Thinking is on by default. `"chat_template_kwargs": {"enable_thinking": false}` 
 | `GPU` | `0` | GPU index or UUID |
 | `PORT` / `BIND` | `8000` / `127.0.0.1` | where the OpenAI-compatible API listens. There is no API key, so only bind to `0.0.0.0` on a trusted network |
 | `TABLE` | `cpu` | where the 20.5 GB n-gram table lives: `cpu` (system RAM), `gpu` (no system RAM, about half the KV cache) or `disk` (untested here) |
+| `VISION` | `off` | `on` to accept pictures ([details](#optional-images)) |
 | `LEN` | `262144` | context length |
 | `BATCH` | `8192` | prompt tokens per prefill chunk |
 | `SEQS` | `64` | requests served at once |
@@ -110,6 +111,32 @@ tok/s with `SPEC=mtp`:
 | 16 | 2,212 | 1,776 | 1,719 | 1,112 |
 | 32 | 2,964 | 2,374 | 2,310 | 1,373 |
 
+## Optional: images
+
+Add `VISION=on` to send pictures as well as text:
+
+```bash
+VISION=on MODEL=~/models/Qwen4-35B-A3B-W4A16-FP8PLE DRAFT=~/models/Qwen4-35B-A3B-Dflash2 ./run.sh
+```
+
+Pictures go in the usual OpenAI format (`image_url`). The weights already contain the vision part; it takes about 0.8 GB more GPU
+memory. Measured with a new picture each time, one user, 10 runs:
+
+| Picture | Tokens | Wait for the first token | Slowest of 10 |
+|---|---:|---:|---:|
+| 640x480 | 331 | 0.08 s | 0.09 s |
+| 1280x720 | 911 | 0.18 s | 0.18 s |
+| 1920x1080 | 2,071 | 0.41 s | 0.41 s |
+| 3840x2160 | 8,191 | 2.7 s | 2.7 s |
+
+It then writes at about 250-350 tok/s. With 32 users each sending a 1280x720 picture, it writes 954 tok/s in total. It answered 85
+of 85 questions about generated test pictures: small text up to 4K, counting shapes, bar charts, and two pictures at once. Video is
+untested.
+
+Text runs at about the same speed with `VISION=on`: most results were within 5% of the tables above, and the first token comes up
+to 0.1 s later with many users. `VISION=on` uses vLLM's Python frontend, because the Rust one sometimes took seconds, and once over
+two minutes, to prepare a picture.
+
 ## Output quality
 
 The patches change how the maths is computed, not the weights. Checked on 4 Dec 2026 against the unpatched image, with the same
@@ -139,7 +166,7 @@ These compare the patches, not the 4-bit weights with the original model.
 
 ## Limits
 
-- Text only (`--language-model-only`), and one GPU.
+- Text only unless you set `VISION=on`, and one GPU.
 - The KV cache is bf16. The FP8 KV cache has not been tested with this repository.
 - `run.sh` passes `--trust-remote-code`, so vLLM runs the Python files in the model folder. On 4 Dec 2026 they were identical to
   the ones Qwen publishes.

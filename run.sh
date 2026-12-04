@@ -12,6 +12,7 @@
 # GPU    GPU index or UUID as nvidia-smi shows it (default 0)
 # PORT   host port (default 8000); BIND host address (default 127.0.0.1; there is no API key)
 # TABLE  where the 20.5 GB n-gram table lives: cpu (default, system RAM), gpu (no system RAM, less KV cache) or disk
+# VISION on to accept pictures (default off, text only)
 # LEN    context length (default 262144)
 # BATCH  prompt tokens per prefill chunk (default 8192)
 # SEQS   requests served at once (default 64)
@@ -28,6 +29,7 @@ GPU="${GPU:-0}"
 PORT="${PORT:-8000}"
 BIND="${BIND:-127.0.0.1}"
 TABLE="${TABLE:-cpu}"
+VISION="${VISION:-off}"
 LEN="${LEN:-262144}"
 BATCH="${BATCH:-8192}"
 SEQS="${SEQS:-64}"
@@ -58,6 +60,12 @@ case "${TABLE}" in
     disk) table=(--engram-config.disk_offload true) ;;
     *) echo "TABLE: cpu, gpu or disk" >&2; exit 1 ;;
 esac
+# vLLM's Rust frontend can take seconds, sometimes minutes, to prepare a picture; the Python one does not
+case "${VISION}" in
+    off) rust=1; text=(--language-model-only) ;;
+    on)  rust=0; text=() ;;
+    *) echo "VISION: on or off" >&2; exit 1 ;;
+esac
 mkdir -p "${CACHE}"
 
 while IFS= read -r f; do
@@ -71,7 +79,7 @@ exec docker run --rm --name "${NAME:-qwen4-sm80}" \
     -v "${CACHE}:/root/.cache" \
     "${mounts[@]}" \
     -e CUDA_DEVICE_ORDER=PCI_BUS_ID -e HF_HUB_OFFLINE=1 -e TRITON_CACHE_DIR=/root/.cache/triton \
-    -e VLLM_USE_RUST_FRONTEND=1 -e VLLM_MARLIN_USE_ATOMIC_ADD=1 \
+    -e VLLM_USE_RUST_FRONTEND="${rust}" -e VLLM_MARLIN_USE_ATOMIC_ADD=1 \
     "${IMAGE}" /model \
     --served-model-name qwen4-35b --host 0.0.0.0 --port 8000 \
     --trust-remote-code \
@@ -79,7 +87,7 @@ exec docker run --rm --name "${NAME:-qwen4-sm80}" \
     --gpu-memory-utilization "${UTIL}" \
     --max-num-batched-tokens "${BATCH}" \
     --max-num-seqs "${SEQS}" \
-    --language-model-only \
+    "${text[@]}" \
     --enable-prefix-caching \
     --reasoning-parser qwen4 \
     --enable-auto-tool-choice --tool-call-parser qwen4 \
