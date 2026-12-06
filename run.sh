@@ -2,13 +2,17 @@
 # Serve Qwen4-35B-A3B on one NVIDIA Ampere (sm_80) GPU: vLLM's own qwen4 image with this repo's patches mounted over it.
 # Stop it with Ctrl-C (or `docker stop qwen4-sm80`).
 #
-#   MODEL=/path/to/Qwen4-35B-A3B-W4A16-FP8PLE DRAFT=/path/to/Qwen4-35B-A3B-Dflash2 ./run.sh      # GPU 0, port 8000
-#   MODEL=... SPEC=mtp ./run.sh                                  # Qwen's own draft layer, no second download
-#   MODEL=... DRAFT=... GPU=1 PORT=8030 BIND=0.0.0.0 ./run.sh    # any vLLM flag can follow, e.g. ./run.sh --max-num-seqs 16
+#   MODEL=/path/to/Qwen4-35B-A3B-W4A16-W8A8Attn-FP8PLE DRAFT=/path/to/Qwen4-35B-A3B-Dflash2 ./run.sh
+#   MODEL=/path/to/Qwen4-35B-A3B-W4A16-FP8PLE DRAFT=... ./run.sh     # works without conversion (auto selects w8a16 mode)
+#   MODEL=... SPEC=mtp ./run.sh                                      # Qwen's own draft layer, no second download
+#   MODEL=... DRAFT=... GPU=1 PORT=8030 BIND=0.0.0.0 ./run.sh        # any vLLM flag can follow
 #
-# MODEL  the downloaded Tech2wild/Qwen4-35B-A3B-W4A16-FP8PLE folder (required)
-# DRAFT  the downloaded RadixArk/Qwen4-35B-A3B-Dflash2 folder (required for SPEC=dflash2)
+# MODEL  downloaded Tech2wild/Qwen4-35B-A3B-W4A16-FP8PLE or tools/make_w8a8_attn.py output (required)
+# DRAFT  downloaded RadixArk/Qwen4-35B-A3B-Dflash2 folder (required for SPEC=dflash2)
+# MODE   sm80_v3 acceleration mode: auto (default: w8a8 if MODEL has int8 attn, else w8a16),
+#        w8a8, w8a16 (on-the-fly weight-only INT8 attn + lm_head), lossless (draft-only INT8, untouched target), or v2 (BF16)
 # SPEC   how tokens are drafted: dflash2 (default, 7 a step), mtp (Qwen's built-in layer, 2 a step) or none
+# KV     KV cache dtype: bf16 (default, ~1.4M tokens) or fp8 (adds --block-size 2304 for dflash2, ~2.7M tokens)
 # GPU    GPU index or UUID as nvidia-smi shows it (default 0)
 # PORT   host port (default 8000); BIND host address (default 127.0.0.1; there is no API key)
 # TABLE  where the 20.5 GB n-gram table lives: cpu (default, system RAM), gpu (no system RAM, less KV cache) or disk
@@ -23,8 +27,10 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-MODEL="${MODEL:?set MODEL to the downloaded Tech2wild/Qwen4-35B-A3B-W4A16-FP8PLE folder}"
+MODEL="${MODEL:?set MODEL to the downloaded model folder}"
+MODE="${MODE:-auto}"
 SPEC="${SPEC:-dflash2}"
+KV="${KV:-bf16}"
 GPU="${GPU:-0}"
 PORT="${PORT:-8000}"
 BIND="${BIND:-127.0.0.1}"
@@ -41,14 +47,48 @@ IMAGE="${IMAGE:-vllm/vllm-openai@sha256:63a160daa7b2c7eac713d2097c6d84d52d4ccf9a
 VLLM=/usr/local/lib/python3.14/dist-packages/vllm
 
 [[ -f "${MODEL}/config.json" ]] || { echo "no config.json in ${MODEL}" >&2; exit 1; }
+
+if [[ "${MODE}" == "auto" ]]; then
+    if grep -q '"int-quantized"' "${MODEL}/config.json" 2>/dev/null; then
+        MODE="w8a8"
+    else
+        MODE="w8a16"
+    fi
+fi
+
+case "${MODE}" in
+    w8a8)
+        draft_lm="i8_hybrid"; draft_mlp="w8"; target_lm="i8_hybrid"; target_attn_w8="0" ;;
+    w8a16)
+        draft_lm="i8_hybrid"; draft_mlp="w8"; target_lm="i8_hybrid"; target_attn_w8="1" ;;
+    lossless)
+        draft_lm="i8_hybrid"; draft_mlp="w8"; target_lm="off";       target_attn_w8="0" ;;
+    v2|off)
+        draft_lm="off";       draft_mlp="off"; target_lm="off";      target_attn_w8="0" ;;
+    *) echo "MODE: auto, w8a8, w8a16, lossless or v2" >&2; exit 1 ;;
+esac
+
 mounts=()
+kv_args=()
+df_extra=""
+case "${KV}" in
+    bf16) ;;
+    fp8)
+        kv_args+=(--kv-cache-dtype fp8)
+        if [[ "${SPEC}" == "dflash2" ]]; then
+            kv_args+=(--block-size 2304)
+            df_extra=',"kv_cache_dtype":"bfloat16"'
+        fi ;;
+    *) echo "KV: bf16 or fp8" >&2; exit 1 ;;
+esac
+
 case "${SPEC}" in
     dflash2)
         DRAFT="${DRAFT:?set DRAFT to the downloaded RadixArk/Qwen4-35B-A3B-Dflash2 folder, or use SPEC=mtp}"
         [[ -f "${DRAFT}/config.json" ]] || { echo "no config.json in ${DRAFT}" >&2; exit 1; }
         # vLLM recognises a DFlash drafter by "dflash" in its path
         mounts+=(-v "${DRAFT}:/qwen4-dflash2:ro")
-        spec=(--speculative-config '{"method":"dflash","model":"/qwen4-dflash2","num_speculative_tokens":7}') ;;
+        spec=(--speculative-config "{\"method\":\"dflash\",\"model\":\"/qwen4-dflash2\",\"num_speculative_tokens\":7${df_extra}}") ;;
     mtp)
         spec=(--speculative-config '{"method":"mtp","num_speculative_tokens":2,"index_share_for_mtp_iteration":true}') ;;
     none) spec=() ;;
@@ -80,6 +120,10 @@ exec docker run --rm --name "${NAME:-qwen4-sm80}" \
     "${mounts[@]}" \
     -e CUDA_DEVICE_ORDER=PCI_BUS_ID -e HF_HUB_OFFLINE=1 -e TRITON_CACHE_DIR=/root/.cache/triton \
     -e VLLM_USE_RUST_FRONTEND="${rust}" -e VLLM_MARLIN_USE_ATOMIC_ADD=1 \
+    -e QWEN4_DRAFT_LM_HEAD_MARLIN="${draft_lm}" \
+    -e QWEN4_DRAFT_MLP_MARLIN="${draft_mlp}" \
+    -e QWEN4_TARGET_LM_HEAD_MARLIN="${target_lm}" \
+    -e QWEN4_TARGET_ATTN_W8A16="${target_attn_w8}" \
     "${IMAGE}" /model \
     --served-model-name qwen4-35b --host 0.0.0.0 --port 8000 \
     --trust-remote-code \
@@ -91,5 +135,5 @@ exec docker run --rm --name "${NAME:-qwen4-sm80}" \
     --enable-prefix-caching \
     --reasoning-parser qwen4 \
     --enable-auto-tool-choice --tool-call-parser qwen4 \
-    "${spec[@]}" "${table[@]}" \
+    "${kv_args[@]}" "${spec[@]}" "${table[@]}" \
     "$@"

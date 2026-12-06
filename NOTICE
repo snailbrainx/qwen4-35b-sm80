@@ -18,6 +18,11 @@ NVIDIA sm_80 (Ampere) GPUs and to accept a DFlash2 drafter; patches/sm80.diff sh
   models/qwen4_exp/nvidia/ops/cute_dsl/hc_down_silu.py
   models/qwen4_exp/nvidia/ops/hc.py
   models/qwen4_exp/nvidia/ops/qsa.py
+  v1/worker/gpu/spec_decode/dflash/utils.py
+
+The following file under patches/vllm/ is original to this repository (Apache-2.0):
+
+  models/qwen4_exp/nvidia/sm80_marlin_v3.py
 
 The changes that let a DFlash2 drafter read Qwen4's hidden states (marked [t2w-dflash-taps] in
 model.py and config.py) are by Tech2wild, from patches/qwen4_dflash2_taps.diff in

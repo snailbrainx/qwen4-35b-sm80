@@ -572,6 +572,18 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
     def compute_candidates(
         self, hidden_states: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        draft_head = getattr(self, "_sm80_draft_lm_head", None)
+        if (
+            draft_head is not None
+            and hidden_states.is_cuda
+            and hidden_states.dtype == torch.bfloat16
+            and 1 <= hidden_states.shape[0] <= draft_head.max_m
+        ):
+            return draft_head.get_top_k_tokens(
+                hidden_states,
+                self.model.candidate_selector.top_k,
+                self.candidate_logits_processor,
+            )
         return self.candidate_logits_processor.get_top_k_tokens(
             self.lm_head, hidden_states, self.model.candidate_selector.top_k
         )
