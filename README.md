@@ -7,8 +7,8 @@ On one NVIDIA CMP 170HX (GA100, sm_80, 64 GB):
 - **At 180 W:** 308 tok/s on prose, 555 on code and 728 on lists for one user (318 / 590 / 781 streaming), 1,162 / 1,830 / 2,847
   across 8 users, and 12,079 tok/s prefill at 8k (11,638 at 32k; 10,515 at 166k).
 - **At 250 W (stock TDP):** 328 tok/s on prose, 579 on code and 743 on lists for one user (339 / 616 / 788 streaming),
-  1,337 / 2,098 / 3,123 across 8 users (2,772 whole / 3,348 streaming on 16-user code), and 13,509 tok/s prefill at 8k
-  (12,884 at 32k; 12,211 at 115k; 11,711 at 225k).
+  1,337 / 2,098 / 3,123 across 8 users, up to 2,235 / 3,659 / 5,323 across 32 users (2,576 / 4,311 / 5,863 streaming), and
+  13,509 tok/s prefill at 8k (12,884 at 32k; 12,211 at 115k; 11,711 at 225k).
 
 The model is served by vLLM's own image `vllm/vllm-openai:qwen4`, which already runs on sm_80. This repository mounts twelve
 files over it: sm_80 decode and prefill kernels, INT8-hybrid `lm_head` and selective W8A16 DFlash2 kernels, and support for a
@@ -88,8 +88,9 @@ Measured on one CMP 170HX (PCIe Gen2 x16), 6 Dec 2026, thinking off, `KV=bf16`, 
 | 4 | 250 W | **2,116 / 2,364** | **1,454 / 1,650** | **881 / 1,019** |
 | 8 | 180 W | 2,847 / 3,108 | 1,830 / 2,167 | 1,162 / 1,299 |
 | 8 | 250 W | **3,123 / 3,428** | **2,098 / 2,457** | **1,337 / 1,523** |
-| 16 *(quick eval)* | 180 W | — | 2,471 / 3,036 | 1,578 / 1,746 |
-| 16 *(quick eval)* | 250 W | — | **2,772 / 3,348** | **1,721 / 1,943** |
+| 16 | 180 W *(quick eval)* | — | 2,471 / 3,036 | 1,578 / 1,746 |
+| 16 | 250 W | **4,127 / 4,559** | **2,836 / 3,242** | **1,792 / 1,997** |
+| 32 | 250 W | **5,323 / 5,863** | **3,659 / 4,311** | **2,235 / 2,576** |
 
 **Reading a prompt, one user (cold prefill)**
 
