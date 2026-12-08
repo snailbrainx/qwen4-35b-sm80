@@ -1,5 +1,5 @@
---- a/vllm/model_executor/kernels/linear/cute_dsl/_skinny_gemm.py
-+++ b/vllm/model_executor/kernels/linear/cute_dsl/_skinny_gemm.py
+--- a/model_executor/kernels/linear/cute_dsl/_skinny_gemm.py
++++ b/model_executor/kernels/linear/cute_dsl/_skinny_gemm.py
 @@ -226,7 +226,7 @@
          )
          smem = cutlass.utils.SmemAllocator()
@@ -9,8 +9,80 @@
              for mi in cutlass.range_constexpr(num_rows):
                  for ni in cutlass.range_constexpr(outputs_per_block):
                      partials[mi, ni, warp_idx] = acc[mi, ni]
---- a/vllm/model_executor/models/config.py
-+++ b/vllm/model_executor/models/config.py
+--- a/model_executor/layers/fused_moe/experts/fused_humming_moe.py
++++ b/model_executor/layers/fused_moe/experts/fused_humming_moe.py
+@@ -187,6 +187,69 @@
+             use_batch_invariant=envs.VLLM_BATCH_INVARIANT,
+             gemm_type=self.humming_gemm_type(),
+         )
++        # SM80 (CMP 170HX, 74 SMs) lossless autotuned overrides for Qwen4-35B-A3B-FP8
++        # (256 experts, BF16 activations x FP8 e4m3fn 128x128 block-scaled weights, FP32 accum).
++        # Verified 100% lossless (identical FP8xBF16 FP32-accum math; higher CTA occupancy).
++        if (
++            self.humming_gemm_type().value == "indexed"
++            and not envs.VLLM_HUMMING_USE_F16_ACCUM
++            and not envs.VLLM_BATCH_INVARIANT
++            and self.num_experts == 256
++            and self.humming_configs["w13"].shape_k == 2048
++            and self.humming_configs["w13"].shape_n == 1024
++            and str(self.humming_configs["w13"].b_dtype) == "float8e4m3"
++            and self.w13_tuning_config
++            and self.w13_tuning_config[-1][2].get("num_sms") == 74
++        ):
++            def _mk74(bs, ws, sk, c, st):
++                return {
++                    "block_shape": bs,
++                    "warp_shape": ws,
++                    "use_stream_k": sk,
++                    "use_f16_accum": False,
++                    "num_sms": 74,
++                    "num_stages": st,
++                    "num_ctas_per_sm": c,
++                    "output_chunk_rows": 0,
++                    "use_pdl": False,
++                    "mma_type": "mma",
++                    "use_tma_a": False,
++                    "use_tma_c": False,
++                    "use_tma_as": False,
++                    "use_tma_as2": False,
++                }
++
++            def _patch_cfg(cfg_list, dec_lo, dec_hi, pf_cfg):
++                out = []
++                pf_added = False
++                for lo, hi, c in cfg_list:
++                    if lo == 48 and hi == 1840:
++                        out.append([48, 256, dec_lo])
++                        out.append([256, 1840, dec_hi])
++                    elif lo >= 29696:
++                        if not pf_added:
++                            out.append([29696, 1073741824, pf_cfg])
++                            pf_added = True
++                    else:
++                        out.append([lo, hi, c])
++                return out
++
++            self.w13_tuning_config = _patch_cfg(
++                self.w13_tuning_config,
++                _mk74((8, 128, 64), (8, 64, 32), False, 3, 3),
++                _mk74((8, 128, 64), (8, 64, 32), False, 4, 3),
++                _mk74((64, 256, 64), (64, 64, 64), False, 2, 2),
++            )
++            self.w2_tuning_config = _patch_cfg(
++                self.w2_tuning_config,
++                _mk74((8, 128, 64), (8, 64, 32), False, 4, 3),
++                _mk74((8, 128, 64), (8, 64, 32), False, 4, 3),
++                _mk74((64, 256, 64), (64, 64, 64), False, 2, 2),
++            )
++            logger.info_once(
++                "SM80 v4: applied CMP 170HX (74-SM) lossless Humming FP8 MoE tuning overrides"
++            )
++
+         self.compute_config_str = json.dumps(self.compute_config)
+         self.w13_tuning_config_str = json.dumps(self.w13_tuning_config)
+         self.w2_tuning_config_str = json.dumps(self.w2_tuning_config)
+--- a/model_executor/models/config.py
++++ b/model_executor/models/config.py
 @@ -1633,6 +1633,7 @@
              "mtp",
              "ngram",
@@ -19,8 +91,8 @@
          }:
              raise NotImplementedError(
                  "Qwen4Exp speculative decoding supports only its native MTP "
---- a/vllm/model_executor/models/qwen3_dflash2.py
-+++ b/vllm/model_executor/models/qwen3_dflash2.py
+--- a/model_executor/models/qwen3_dflash2.py
++++ b/model_executor/models/qwen3_dflash2.py
 @@ -563,10 +563,27 @@
              scale=float(draft_config.get("output_multiplier", 1.0)),
              soft_cap=softcap if softcap > 0 else None,
@@ -49,8 +121,8 @@
          return self.candidate_logits_processor.get_top_k_tokens(
              self.lm_head, hidden_states, self.model.candidate_selector.top_k
          )
---- a/vllm/models/qwen4_exp/nvidia/hyperconnection.py
-+++ b/vllm/models/qwen4_exp/nvidia/hyperconnection.py
+--- a/models/qwen4_exp/nvidia/hyperconnection.py
++++ b/models/qwen4_exp/nvidia/hyperconnection.py
 @@ -47,6 +47,8 @@
      hc_combine_norm,
      hc_down_silu_sm100,
@@ -158,8 +230,8 @@
          gate = self.input_mix_weight_up(lowrank)  # [M, D]
          return hc_gate_mix(xn, gate, self.hc_count)
  
---- a/vllm/models/qwen4_exp/nvidia/low_latency_gemm.py
-+++ b/vllm/models/qwen4_exp/nvidia/low_latency_gemm.py
+--- a/models/qwen4_exp/nvidia/low_latency_gemm.py
++++ b/models/qwen4_exp/nvidia/low_latency_gemm.py
 @@ -22,8 +22,438 @@
      UnquantizedEmbeddingMethod,
  )
@@ -785,8 +857,8 @@
  
      if warmup_configs:
          shape_dynamic_skinny_gemm.request_warmup_configs(dtype, warmup_configs)
---- a/vllm/models/qwen4_exp/nvidia/model.py
-+++ b/vllm/models/qwen4_exp/nvidia/model.py
+--- a/models/qwen4_exp/nvidia/model.py
++++ b/models/qwen4_exp/nvidia/model.py
 @@ -5,6 +5,7 @@
  from collections.abc import Iterable
  from itertools import islice
@@ -951,8 +1023,8 @@
  ):
      # The QSA indexer is not listed: quant configs read this mapping before the
      # model is built, and `Qwen4ExpQSAAttention` fuses `indexer.index_qk_proj`
---- a/vllm/models/qwen4_exp/nvidia/ops/cute_dsl/_hc_down_silu_fma.py
-+++ b/vllm/models/qwen4_exp/nvidia/ops/cute_dsl/_hc_down_silu_fma.py
+--- a/models/qwen4_exp/nvidia/ops/cute_dsl/_hc_down_silu_fma.py
++++ b/models/qwen4_exp/nvidia/ops/cute_dsl/_hc_down_silu_fma.py
 @@ -41,6 +41,7 @@
          prefetch_pdl_weights: bool = False,
          rank: int = 320,
@@ -1004,8 +1076,8 @@
 -        cute.arch.griddepcontrol_launch_dependents()
 +        if const_expr(self.use_pdl):
 +            cute.arch.griddepcontrol_launch_dependents()
---- a/vllm/models/qwen4_exp/nvidia/ops/cute_dsl/hc_down_silu.py
-+++ b/vllm/models/qwen4_exp/nvidia/ops/cute_dsl/hc_down_silu.py
+--- a/models/qwen4_exp/nvidia/ops/cute_dsl/hc_down_silu.py
++++ b/models/qwen4_exp/nvidia/ops/cute_dsl/hc_down_silu.py
 @@ -53,6 +53,8 @@
          self._warmup_registered = False
  
@@ -1064,8 +1136,8 @@
  
  
  __all__ = [
---- a/vllm/models/qwen4_exp/nvidia/ops/hc.py
-+++ b/vllm/models/qwen4_exp/nvidia/ops/hc.py
+--- a/models/qwen4_exp/nvidia/ops/hc.py
++++ b/models/qwen4_exp/nvidia/ops/hc.py
 @@ -373,17 +373,21 @@
  
      Rounds the gate to the input dtype before the sigmoid, as F.linear does.
@@ -1270,8 +1342,8 @@
      "hc_gate_mix",
      "hc_silu",
  ]
---- a/vllm/models/qwen4_exp/nvidia/ops/qsa.py
-+++ b/vllm/models/qwen4_exp/nvidia/ops/qsa.py
+--- a/models/qwen4_exp/nvidia/ops/qsa.py
++++ b/models/qwen4_exp/nvidia/ops/qsa.py
 @@ -655,6 +655,40 @@
      return 64, 1, 2
  
@@ -1814,7 +1886,7 @@
      q: torch.Tensor,
      k_cache: torch.Tensor,
 --- /dev/null
-+++ b/vllm/models/qwen4_exp/nvidia/sm80_marlin_v3.py
++++ b/models/qwen4_exp/nvidia/sm80_marlin_v3.py
 @@ -0,0 +1,686 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""SM80 (CMP 170HX / A100) on-the-fly INT8/Marlin hybrid acceleration for Qwen4-35B + DFlash2.
@@ -2502,8 +2574,8 @@
 +                extra_bytes / (1 << 20),
 +                time.perf_counter() - t0,
 +            )
---- a/vllm/v1/worker/gpu/spec_decode/dflash/utils.py
-+++ b/vllm/v1/worker/gpu/spec_decode/dflash/utils.py
+--- a/v1/worker/gpu/spec_decode/dflash/utils.py
++++ b/v1/worker/gpu/spec_decode/dflash/utils.py
 @@ -72,4 +72,12 @@
              del dflash_model.lm_head
          dflash_model.lm_head = target_lm_head

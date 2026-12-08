@@ -9,6 +9,7 @@ vllm/vllm-openai:qwen4 image (vLLM 0.1.dev26393+gf247de72b), changed to run fast
 NVIDIA sm_80 (Ampere) GPUs and to accept a DFlash2 drafter; patches/sm80.diff shows every change:
 
   model_executor/kernels/linear/cute_dsl/_skinny_gemm.py
+  model_executor/layers/fused_moe/experts/fused_humming_moe.py
   model_executor/models/config.py
   model_executor/models/qwen3_dflash2.py
   models/qwen4_exp/nvidia/hyperconnection.py

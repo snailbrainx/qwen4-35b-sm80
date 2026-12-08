@@ -2,15 +2,17 @@
 # Serve Qwen4-35B-A3B on one NVIDIA Ampere (sm_80) GPU: vLLM's own qwen4 image with this repo's patches mounted over it.
 # Stop it with Ctrl-C (or `docker stop qwen4-sm80`).
 #
-#   MODEL=/path/to/Qwen4-35B-A3B-W4A16-W8A8Attn-FP8PLE DRAFT=/path/to/Qwen4-35B-A3B-Dflash2 ./run.sh
-#   MODEL=/path/to/Qwen4-35B-A3B-W4A16-FP8PLE DRAFT=... ./run.sh     # works without conversion (auto selects w8a16 mode)
-#   MODEL=... SPEC=mtp ./run.sh                                      # Qwen's own draft layer, no second download
-#   MODEL=... DRAFT=... GPU=1 PORT=8030 BIND=0.0.0.0 ./run.sh        # any vLLM flag can follow
+#   MODEL=/path/to/Qwen4-35B-A3B-FP8 DRAFT=/path/to/Qwen4-35B-A3B-Dflash2 ./run.sh       # official FP8 (auto: lossless + Humming)
+#   MODEL=/path/to/Qwen4-35B-A3B-W4A16-W8A8Attn-FP8PLE DRAFT=... ./run.sh                # 4-bit max speed (auto: w8a8)
+#   MODEL=/path/to/Qwen4-35B-A3B-W4A16-FP8PLE DRAFT=... ./run.sh                         # 4-bit without conversion (auto: w8a16)
+#   MODEL=... SPEC=mtp ./run.sh                                                          # Qwen's own draft layer, no second download
+#   MODEL=... DRAFT=... GPU=1 PORT=8030 BIND=0.0.0.0 ./run.sh                            # any vLLM flag can follow
 #
-# MODEL  downloaded Tech2wild/Qwen4-35B-A3B-W4A16-FP8PLE or tools/make_w8a8_attn.py output (required)
+# MODEL  downloaded Qwen/Qwen4-35B-A3B-FP8 (recommended, 100% lossless), Tech2wild W4A16-FP8PLE, or make_w8a8_attn.py output
 # DRAFT  downloaded RadixArk/Qwen4-35B-A3B-Dflash2 folder (required for SPEC=dflash2)
-# MODE   sm80_v3 acceleration mode: auto (default: w8a8 if MODEL has int8 attn, else w8a16),
-#        w8a8, w8a16 (on-the-fly weight-only INT8 attn + lm_head), lossless (draft-only INT8, untouched target), or v2 (BF16)
+# MODE   acceleration mode: auto (default: lossless for official FP8, w8a8 if int8 attn, else w8a16),
+#        lossless (draft-only INT8, untouched target), w8a8, w8a16 (on-the-fly weight-only INT8 attn + lm_head), or v2 (all BF16)
+# MOE_BACKEND  MoE kernel backend: auto (default: humming for official FP8 on sm_80, else vLLM default), humming, or marlin
 # SPEC   how tokens are drafted: dflash2 (default, 7 a step), mtp (Qwen's built-in layer, 2 a step) or none
 # KV     KV cache dtype: bf16 (default, ~1.4M tokens) or fp8 (adds --block-size 2304 for dflash2, ~2.7M tokens)
 # GPU    GPU index or UUID as nvidia-smi shows it (default 0)
@@ -29,6 +31,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MODEL="${MODEL:?set MODEL to the downloaded model folder}"
 MODE="${MODE:-auto}"
+MOE_BACKEND="${MOE_BACKEND:-auto}"
 SPEC="${SPEC:-dflash2}"
 KV="${KV:-bf16}"
 GPU="${GPU:-0}"
@@ -48,13 +51,32 @@ VLLM=/usr/local/lib/python3.14/dist-packages/vllm
 
 [[ -f "${MODEL}/config.json" ]] || { echo "no config.json in ${MODEL}" >&2; exit 1; }
 
+is_fp8=0
+if grep -Eq '"quant_method"[[:space:]]*:[[:space:]]*"fp8"' "${MODEL}/config.json" 2>/dev/null; then
+    is_fp8=1
+fi
+
 if [[ "${MODE}" == "auto" ]]; then
-    if grep -q '"int-quantized"' "${MODEL}/config.json" 2>/dev/null; then
+    if (( is_fp8 )); then
+        MODE="lossless"
+    elif grep -q '"int-quantized"' "${MODEL}/config.json" 2>/dev/null; then
         MODE="w8a8"
     else
         MODE="w8a16"
     fi
 fi
+
+moe_args=()
+case "${MOE_BACKEND}" in
+    auto)
+        if (( is_fp8 )); then
+            moe_args=(--kernel-config.moe_backend humming)
+        fi ;;
+    humming|marlin)
+        moe_args=(--kernel-config.moe_backend "${MOE_BACKEND}") ;;
+    default) ;;
+    *) echo "MOE_BACKEND: auto, humming, marlin or default" >&2; exit 1 ;;
+esac
 
 case "${MODE}" in
     w8a8)
@@ -135,5 +157,5 @@ exec docker run --rm --name "${NAME:-qwen4-sm80}" \
     --enable-prefix-caching \
     --reasoning-parser qwen4 \
     --enable-auto-tool-choice --tool-call-parser qwen4 \
-    "${kv_args[@]}" "${spec[@]}" "${table[@]}" \
+    "${kv_args[@]}" "${spec[@]}" "${table[@]}" "${moe_args[@]}" \
     "$@"
